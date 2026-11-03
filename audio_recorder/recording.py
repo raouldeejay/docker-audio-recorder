@@ -7,8 +7,22 @@ import re
 import struct
 import subprocess
 import threading
+from pathlib import Path
 
-from werkzeug.utils import secure_filename
+MAX_RECORDING_PATH_DEPTH = 8
+MAX_RECORDING_SEGMENT_BYTES = 255
+
+FILENAME_TEMPLATES = {
+    "release": "[{artist} - ]{release_title}[ ({catalog_number}, {release_year})]",
+    "release_track": (
+        "[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]"
+        "/[{disc_number}-]{track_position}. [{track_artist} - ]{title}"
+    ),
+    "release_side": (
+        "[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]"
+        "/{release_title} - Side {discogs_side}"
+    ),
+}
 
 
 def generate_filename(ext="aiff"):
@@ -21,6 +35,8 @@ def generate_filename(ext="aiff"):
 
 def clean_recording_filename(filename, file_format):
     """Return a safe, canonical recording filename and its format."""
+    if not isinstance(filename, str):
+        raise ValueError("Filename must be a string")
     filename = filename.strip()
     if not filename:
         ext = "aiff" if file_format == "aiff" else file_format
@@ -39,18 +55,83 @@ def clean_recording_filename(filename, file_format):
     elif lower.endswith(".flac"):
         filename = filename[:-5]
         file_format = "flac"
+    elif lower.endswith(".mp3"):
+        filename = filename[:-4]
+        file_format = "mp3"
 
     ext = "aiff" if file_format == "aiff" else file_format
-    parts = [secure_filename(part) for part in re.split(r"[\\/]+", filename)]
+    parts = [_clean_recording_path_segment(part) for part in re.split(r"[\\/]+", filename)]
     parts = [part for part in parts if part]
     if not parts:
         raise ValueError("Filename must contain at least one letter or number")
-    if len(parts) > 8:
+    if len(parts) > MAX_RECORDING_PATH_DEPTH:
         raise ValueError("Too many folder levels (maximum 7)")
-    if any(len(part) > 255 - len(ext) - 1 for part in parts):
+    if any(
+        len(part.encode("utf-8")) > MAX_RECORDING_SEGMENT_BYTES - len(ext.encode("utf-8")) - 1
+        for part in parts
+    ):
         raise ValueError("Filename is too long (maximum 255 characters per part)")
 
     return "/".join(parts[:-1] + [f"{parts[-1]}.{ext}"]), file_format
+
+
+def _clean_recording_path_segment(segment):
+    """Validate one portable recording path segment without changing its name."""
+    segment = segment.strip()
+    if not segment:
+        return ""
+    if segment in (".", ".."):
+        raise ValueError("Filename must not contain path traversal")
+    if any(ord(char) < 32 or ord(char) == 127 for char in segment):
+        raise ValueError("Filename must not contain control characters")
+    if "\x00" in segment:
+        raise ValueError("Filename must not contain null characters")
+    return segment
+
+
+def render_recording_filename_template(template, metadata):
+    """Render a safe relative path from a constrained metadata template.
+
+    Placeholders use ``{field}``. A bracketed section, such as
+    ``[ ({catalog_number}, {release_year})]``, is emitted only when every
+    placeholder in that section has a non-empty value.
+    """
+    if not isinstance(template, str) or not template.strip():
+        raise ValueError("Filename template is required")
+    if not isinstance(metadata, dict):
+        raise ValueError("Metadata must be an object")
+
+    values = {}
+    for key, value in metadata.items():
+        if value is None:
+            continue
+        value = str(value).strip()
+        if "/" in value or "\\" in value:
+            raise ValueError(f"Metadata {key} must not contain path separators")
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError(f"Metadata {key} must not contain control characters")
+        values[key] = value
+    field_pattern = re.compile(r"\{([a-z_]+)\}")
+
+    def replace_optional(match):
+        section = match.group(1)
+        fields = field_pattern.findall(section)
+        if not fields:
+            raise ValueError("Optional template sections must contain a placeholder")
+        if any(not values.get(field) for field in fields):
+            return ""
+        return field_pattern.sub(lambda field: values[field.group(1)], section)
+
+    rendered = re.sub(r"\[([^\[\]]*)\]", replace_optional, template)
+    if "[" in rendered or "]" in rendered:
+        raise ValueError("Filename template contains invalid optional sections")
+    missing = [field for field in field_pattern.findall(rendered) if not values.get(field)]
+    if missing:
+        raise ValueError(f"Filename template requires metadata: {', '.join(sorted(set(missing)))}")
+    rendered = field_pattern.sub(lambda field: values[field.group(1)], rendered)
+    if "{" in rendered or "}" in rendered:
+        raise ValueError("Filename template contains invalid placeholders")
+    return rendered
 
 
 def resolve_recording_path(relname, recordings_root):
@@ -96,7 +177,7 @@ def get_audio_formats(bitdepth):
 
 def normalize_file_format(fmt):
     fmt = (fmt or "aiff").strip().lower().lstrip(".")
-    return fmt if fmt in {"aiff", "wav", "flac"} else "aiff"
+    return fmt if fmt in {"aiff", "wav", "flac", "mp3"} else "aiff"
 
 
 def wav_header(rate, channels, depth, data_bytes=0x7FFFF000):
@@ -164,6 +245,82 @@ def _aiff_header(rate, channels, depth, data_bytes=0):
         + b"SSND"
         + struct.pack(">III", ssnd_data_size, 0, 0)
     )
+
+
+def _aiff_extended_to_rate(value):
+    """Convert an 80-bit AIFF extended float sample rate to an integer."""
+    exponent, mantissa = struct.unpack(">HQ", value)
+    if not exponent or not mantissa:
+        return 0
+    sign = -1 if exponent & 0x8000 else 1
+    exponent = (exponent & 0x7FFF) - 16383
+    return round(sign * mantissa * (2 ** (exponent - 63)))
+
+
+def convert_aiff_to_wav(source_path, target_path):
+    """Convert uncompressed AIFF PCM to a seekable WAV file without FFmpeg."""
+    source_path = Path(source_path)
+    target_path = Path(target_path)
+
+    with source_path.open("rb") as source:
+        if source.read(4) != b"FORM":
+            raise ValueError("Recording is not an AIFF file")
+        source.read(4)
+        if source.read(4) != b"AIFF":
+            raise ValueError("Only uncompressed AIFF recordings are supported")
+
+        comm = None
+        sound_data_offset = None
+        sound_data_bytes = None
+        while True:
+            chunk_id = source.read(4)
+            if not chunk_id:
+                break
+            chunk_size_bytes = source.read(4)
+            if len(chunk_size_bytes) != 4:
+                raise ValueError("AIFF chunk is truncated")
+            chunk_size = struct.unpack(">I", chunk_size_bytes)[0]
+            chunk_start = source.tell()
+            if chunk_id == b"COMM":
+                comm = source.read(chunk_size)
+            elif chunk_id == b"SSND":
+                if chunk_size < 8:
+                    raise ValueError("AIFF sound data is invalid")
+                offset, _ = struct.unpack(">II", source.read(8))
+                if offset > chunk_size - 8:
+                    raise ValueError("AIFF sound data offset is invalid")
+                sound_data_offset = source.tell() + offset
+                sound_data_bytes = chunk_size - 8 - offset
+            source.seek(chunk_start + chunk_size + (chunk_size % 2))
+            if comm is not None and sound_data_offset is not None:
+                break
+
+        if comm is None or len(comm) < 18 or sound_data_offset is None:
+            raise ValueError("AIFF recording is missing PCM data")
+        channels, _, depth = struct.unpack(">H I H", comm[:8])
+        rate = _aiff_extended_to_rate(comm[8:18])
+        width = depth // 8
+        if channels < 1 or width not in (1, 2, 3, 4) or rate < 1:
+            raise ValueError("AIFF recording has unsupported PCM settings")
+        if sound_data_bytes % (channels * width):
+            raise ValueError("AIFF PCM data is not frame-aligned")
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target_path.with_name(f".{target_path.name}.tmp")
+        with temporary.open("wb") as target:
+            target.write(wav_header(rate, channels, depth, data_bytes=sound_data_bytes))
+            source.seek(sound_data_offset)
+            remaining = sound_data_bytes
+            chunk_size = 1024 * 1024
+            while remaining:
+                chunk = source.read(min(chunk_size, remaining))
+                if not chunk:
+                    temporary.unlink(missing_ok=True)
+                    raise ValueError("AIFF PCM data is truncated")
+                target.write(_pcm_le_to_be(chunk, depth))
+                remaining -= len(chunk)
+        temporary.replace(target_path)
+    return target_path
 
 
 class WavRecorder:
@@ -238,10 +395,11 @@ class AiffRecorder:
             return self.data_bytes
 
 
-class FlacRecorder:
-    """Encode native capture PCM to FLAC through FFmpeg."""
+class FfmpegPcmRecorder:
+    """Encode native capture PCM through FFmpeg."""
 
-    format_name = "flac"
+    format_name = "audio"
+    codec_args = ()
 
     def __init__(self, path, rate, channels, depth):
         self.path = path
@@ -267,8 +425,7 @@ class FlacRecorder:
                 str(self.channels),
                 "-i",
                 "pipe:0",
-                "-c:a",
-                "flac",
+                *self.codec_args,
                 "-y",
                 path,
             ],
@@ -298,5 +455,21 @@ class FlacRecorder:
                     error = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
                 self._proc.stderr.close()
             if return_code:
-                raise RuntimeError(f"FLAC encoder failed: {error or return_code}")
+                raise RuntimeError(
+                    f"{self.format_name.upper()} encoder failed: {error or return_code}"
+                )
             return self.data_bytes
+
+
+class FlacRecorder(FfmpegPcmRecorder):
+    """Encode native capture PCM to lossless FLAC through FFmpeg."""
+
+    format_name = "flac"
+    codec_args = ("-c:a", "flac")
+
+
+class Mp3Recorder(FfmpegPcmRecorder):
+    """Encode native capture PCM to high-quality CBR MP3 through FFmpeg."""
+
+    format_name = "mp3"
+    codec_args = ("-c:a", "libmp3lame", "-b:a", "320k")

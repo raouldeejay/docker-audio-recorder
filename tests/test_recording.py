@@ -1,7 +1,9 @@
 import tempfile
 import unittest
 import json
-from unittest.mock import patch
+import io
+import os
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,22 +16,102 @@ from audio_recorder.hardware import (
 )
 from audio_recorder.recording import (
     AiffRecorder,
+    convert_aiff_to_wav,
     FlacRecorder,
+    FILENAME_TEMPLATES,
+    Mp3Recorder,
     WavRecorder,
     clean_recording_filename,
     normalize_file_format,
+    render_recording_filename_template,
     resolve_recording_path,
 )
+from audio_recorder.discogs import DiscogsClient
 
 
 class RecordingFilenameTests(unittest.TestCase):
-    def test_filename_sanitizes_directories_and_extension(self):
+    def test_filename_preserves_spaces_and_punctuation(self):
         filename, file_format = clean_recording_filename(
-            "../Artist Name/01 - Track.wav", "aiff"
+            "Artist Name/01 - Track (Live).wav", "aiff"
         )
 
-        self.assertEqual(filename, "Artist_Name/01_-_Track.wav")
+        self.assertEqual(filename, "Artist Name/01 - Track (Live).wav")
         self.assertEqual(file_format, "wav")
+
+    def test_filename_rejects_path_traversal(self):
+        with self.assertRaisesRegex(ValueError, "path traversal"):
+            clean_recording_filename("../Artist/Track", "aiff")
+
+    def test_filename_template_handles_optional_release_metadata(self):
+        template = (
+            "[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]"
+            "/[{disc_number}-]{track_position}. [{track_artist} - ]{title}"
+        )
+        filename = render_recording_filename_template(
+            template,
+            {
+                "artist": "Artist & Guest",
+                "release_title": "Release: Deluxe",
+                "catalog_number": "CAT 001",
+                "release_year": "2026",
+                "disc_number": "2",
+                "track_position": "03",
+                "track_artist": "Guest",
+                "title": "A Title!",
+            },
+        )
+
+        self.assertEqual(
+            filename,
+            "Artist & Guest - Release: Deluxe (CAT 001, 2026)/2-03. Guest - A Title!",
+        )
+
+    def test_filename_template_omits_empty_optional_sections(self):
+        template = "[{artist} - ]{release_title}/[{disc_number}-]{track_position}. {title}"
+
+        filename = render_recording_filename_template(
+            template,
+            {"release_title": "An EP", "track_position": "01", "title": "First Track"},
+        )
+
+        self.assertEqual(filename, "An EP/01. First Track")
+
+    def test_filename_template_rejects_metadata_path_separators(self):
+        with self.assertRaisesRegex(ValueError, "path separators"):
+            render_recording_filename_template(
+                "{artist}/{track_position}. {title}",
+                {"artist": "Artist/Injected", "track_position": "01", "title": "Track"},
+            )
+
+    def test_release_side_template_uses_side_metadata(self):
+        filename = render_recording_filename_template(
+            FILENAME_TEMPLATES["release_side"],
+            {
+                "artist": "Artist",
+                "release_title": "An Album",
+                "catalog_number": "CAT 1",
+                "release_year": "2026",
+                "discogs_side": "A",
+            },
+        )
+
+        self.assertEqual(
+            filename,
+            "Artist - An Album (CAT 1, 2026)/An Album - Side A",
+        )
+
+    def test_release_template_uses_release_metadata(self):
+        filename = render_recording_filename_template(
+            FILENAME_TEMPLATES["release"],
+            {
+                "artist": "Artist",
+                "release_title": "An Album",
+                "catalog_number": "CAT 1",
+                "release_year": "2026",
+            },
+        )
+
+        self.assertEqual(filename, "Artist - An Album (CAT 1, 2026)")
 
     def test_path_resolution_avoids_overwriting_existing_recordings(self):
         with tempfile.TemporaryDirectory() as root:
@@ -39,6 +121,200 @@ class RecordingFilenameTests(unittest.TestCase):
             filename = resolve_recording_path("album/track.wav", root)
 
             self.assertEqual(filename, "album/track_1.wav")
+
+
+class DiscogsClientTests(unittest.TestCase):
+    def test_search_releases_normalizes_discogs_results(self):
+        response = {
+            "results": [
+                {
+                    "id": 123,
+                    "title": "Artist - Release",
+                    "year": 2024,
+                    "country": "UK",
+                    "label": ["Example Label"],
+                    "catno": "EX 001",
+                    "format": ["Vinyl", "LP"],
+                    "thumb": "https://images.example/release.jpg",
+                }
+            ]
+        }
+        with patch(
+            "audio_recorder.discogs.urlopen",
+            return_value=io.BytesIO(json.dumps(response).encode()),
+        ) as urlopen:
+            results = DiscogsClient("secret").search_releases("release")
+
+        self.assertEqual(results[0]["id"], 123)
+        self.assertEqual(results[0]["label"], "Example Label")
+        self.assertEqual(results[0]["format"], "Vinyl, LP")
+        self.assertEqual(results[0]["artist"], "Artist")
+        self.assertEqual(results[0]["title"], "Release")
+        self.assertEqual(results[0]["thumbnail"], "https://images.example/release.jpg")
+        request = urlopen.call_args.args[0]
+        self.assertIn("type=release", request.full_url)
+        self.assertEqual(request.headers["Authorization"], "Discogs token=secret")
+
+    def test_get_release_normalizes_release_and_tracks(self):
+        response = {
+            "id": 123,
+            "title": "Release",
+            "year": 2024,
+            "artists": [{"name": "Artist"}],
+            "labels": [{"name": "Example Label", "catno": "EX 001"}],
+            "formats": [{"name": "Vinyl", "descriptions": ["LP", "45 RPM"]}],
+            "images": [{"type": "primary", "uri150": "https://images.example/cover.jpg"}],
+            "tracklist": [
+                {"position": "A1", "title": "First Track"},
+                {
+                    "position": "B1",
+                    "title": "Second Track",
+                    "artists": [{"name": "Guest"}],
+                    "duration": "4:00",
+                },
+                {"type_": "heading", "title": "Bonus Disc"},
+            ],
+        }
+        with patch(
+            "audio_recorder.discogs.urlopen",
+            return_value=io.BytesIO(json.dumps(response).encode()),
+        ):
+            release = DiscogsClient("secret").get_release(123)
+
+        self.assertEqual(release["artist"], "Artist")
+        self.assertEqual(release["catalog_number"], "EX 001")
+        self.assertEqual(release["format"], "Vinyl, LP, 45 RPM")
+        self.assertEqual(release["thumbnail"], "https://images.example/cover.jpg")
+        self.assertEqual(
+            release["tracks"],
+            [
+                {
+                    "position": "A1",
+                    "title": "First Track",
+                    "artist": "Artist",
+                    "duration": "",
+                    "duration_seconds": None,
+                    "side": "A",
+                    "medium": "",
+                    "sequence": 1,
+                },
+                {
+                    "position": "B1",
+                    "title": "Second Track",
+                    "artist": "Guest",
+                    "duration": "4:00",
+                    "duration_seconds": 240,
+                    "side": "B",
+                    "medium": "",
+                    "sequence": 1,
+                },
+            ],
+        )
+
+    def test_get_release_identifies_numbered_disc_tracks(self):
+        response = {
+            "id": 123,
+            "tracklist": [{"position": "2-03", "title": "Third Track", "duration": "1:02:03"}],
+        }
+        with patch(
+            "audio_recorder.discogs.urlopen",
+            return_value=io.BytesIO(json.dumps(response).encode()),
+        ):
+            release = DiscogsClient("secret").get_release(123)
+
+        self.assertEqual(
+            release["tracks"][0],
+            {
+                "position": "2-03",
+                "title": "Third Track",
+                "artist": "",
+                "duration": "1:02:03",
+                "duration_seconds": 3723,
+                "side": "",
+                "medium": "2",
+                "sequence": 3,
+            },
+        )
+
+    def test_anonymous_client_omits_authorization_header(self):
+        with patch(
+            "audio_recorder.discogs.urlopen",
+            return_value=io.BytesIO(b'{"results": []}'),
+        ) as urlopen:
+            DiscogsClient("").search_releases("release")
+
+        self.assertIsNone(urlopen.call_args.args[0].get_header("Authorization"))
+
+
+class DiscogsApiTests(unittest.TestCase):
+    def setUp(self):
+        self.client = recorder_app.app.test_client()
+        self.original_anonymous_limit = recorder_app.DISCOGS_ANONYMOUS_MAX_REQUESTS
+        recorder_app.discogs_anonymous_requests.clear()
+        recorder_app.discogs_cache.clear()
+
+    def tearDown(self):
+        recorder_app.DISCOGS_ANONYMOUS_MAX_REQUESTS = self.original_anonymous_limit
+        recorder_app.discogs_anonymous_requests.clear()
+        recorder_app.discogs_cache.clear()
+
+    def test_reports_configuration_without_exposing_token(self):
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": "secret"}, clear=False):
+            response = self.client.get("/api/discogs/status")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json,
+            {"configured": True, "available": True, "anonymous_limit": None},
+        )
+        self.assertNotIn("secret", response.get_data(as_text=True))
+
+    def test_falls_back_to_anonymous_search_when_unconfigured(self):
+        discogs = MagicMock()
+        discogs.search_releases.return_value = [{"id": 123, "title": "Release"}]
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": ""}, clear=False):
+            with patch("app._discogs_client", return_value=discogs):
+                response = self.client.get("/api/discogs/search?q=Release")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["results"][0]["id"], 123)
+
+    def test_limits_uncached_anonymous_requests(self):
+        recorder_app.DISCOGS_ANONYMOUS_MAX_REQUESTS = 1
+        discogs = MagicMock()
+        discogs.search_releases.return_value = []
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": ""}, clear=False):
+            with patch("app._discogs_client", return_value=discogs):
+                first = self.client.get("/api/discogs/search?q=First")
+                second = self.client.get("/api/discogs/search?q=Second")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 429)
+        self.assertIn("Anonymous Discogs lookup limit", second.json["error"])
+
+    def test_searches_and_reads_release_via_server_client(self):
+        discogs = MagicMock()
+        discogs.search_releases.return_value = [{"id": 123, "title": "Release"}]
+        discogs.get_release.return_value = {"id": 123, "title": "Release", "tracks": []}
+        with patch("app._discogs_client", return_value=discogs):
+            search = self.client.get("/api/discogs/search?q=Release")
+            release = self.client.get("/api/discogs/releases/123")
+
+        self.assertEqual(search.status_code, 200)
+        self.assertEqual(search.json["results"][0]["id"], 123)
+        self.assertEqual(release.status_code, 200)
+        self.assertEqual(release.json["release"]["title"], "Release")
+        discogs.search_releases.assert_called_once_with("Release")
+        discogs.get_release.assert_called_once_with(123)
+
+    def test_thumbnail_returns_not_found_without_discogs_artwork(self):
+        discogs = MagicMock()
+        discogs.get_release.return_value = {"id": 123, "thumbnail": ""}
+        with patch("app._discogs_client", return_value=discogs):
+            thumbnail = self.client.get("/api/discogs/releases/123/thumbnail")
+
+        self.assertEqual(thumbnail.status_code, 404)
+        self.assertEqual(thumbnail.json["error"], "Discogs release has no thumbnail")
 
 
 class HostMachineNameTests(unittest.TestCase):
@@ -78,6 +354,19 @@ class PcmRecorderTests(unittest.TestCase):
             self.assertEqual(recorder.close(), 2)
             self.assertEqual(path.read_bytes()[-2:], b"\x12\x34")
 
+    def test_converts_aiff_to_seekable_wav(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root, "recording.aiff")
+            target = Path(root, "playback.wav")
+            recorder = AiffRecorder(source, 48000, 1, 16)
+            recorder.write(b"\x34\x12")
+            recorder.close()
+
+            convert_aiff_to_wav(source, target)
+
+            self.assertEqual(target.read_bytes()[:4], b"RIFF")
+            self.assertEqual(target.read_bytes()[44:], b"\x34\x12")
+
     def test_flac_recorder_encodes_capture_pcm(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "recording.flac")
@@ -93,6 +382,31 @@ class PcmRecorderTests(unittest.TestCase):
         self.assertEqual(filename, "album/track.flac")
         self.assertEqual(file_format, "flac")
         self.assertEqual(normalize_file_format("FLAC"), "flac")
+
+    def test_mp3_filename_and_format_are_normalized(self):
+        filename, file_format = clean_recording_filename("album/track.mp3", "aiff")
+
+        self.assertEqual(filename, "album/track.mp3")
+        self.assertEqual(file_format, "mp3")
+        self.assertEqual(normalize_file_format("MP3"), "mp3")
+
+    def test_mp3_recorder_uses_high_quality_lame_encoding(self):
+        with patch("audio_recorder.recording.subprocess.Popen") as popen:
+            Mp3Recorder("/tmp/recording.mp3", 48000, 2, 24)
+
+        command = popen.call_args.args[0]
+        self.assertIn("libmp3lame", command)
+        self.assertIn("320k", command)
+
+    def test_mp3_recorder_encodes_capture_pcm(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "recording.mp3")
+            recorder = Mp3Recorder(path, 48000, 1, 16)
+            recorder.write(b"\x00\x00" * 4800)
+
+            self.assertEqual(recorder.close(), 9600)
+            self.assertGreater(path.stat().st_size, 0)
+            self.assertTrue(path.read_bytes().startswith((b"ID3", b"\xff")))
 
 
 class HardwareParsingTests(unittest.TestCase):
@@ -134,7 +448,12 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.original_root = recorder_app.RECORDINGS_ROOT
         self.original_recorder = recorder_app.wav_recorder
         self.original_direct_path = recorder_app.direct_record_path
+        self.original_is_recording = recorder_app.is_recording
+        self.original_recording_started_at = recorder_app.recording_started_at
+        self.original_playback_cache_root = recorder_app.PLAYBACK_CACHE_ROOT
+        self.original_playback_cache_max_bytes = recorder_app.PLAYBACK_CACHE_MAX_BYTES
         recorder_app.RECORDINGS_ROOT = self.root.name
+        recorder_app.PLAYBACK_CACHE_ROOT = Path(self.root.name, "playback-cache")
         recorder_app.wav_recorder = None
         recorder_app.direct_record_path = None
         self.client = recorder_app.app.test_client()
@@ -143,6 +462,10 @@ class RecordingLibraryApiTests(unittest.TestCase):
         recorder_app.RECORDINGS_ROOT = self.original_root
         recorder_app.wav_recorder = self.original_recorder
         recorder_app.direct_record_path = self.original_direct_path
+        recorder_app.is_recording = self.original_is_recording
+        recorder_app.recording_started_at = self.original_recording_started_at
+        recorder_app.PLAYBACK_CACHE_ROOT = self.original_playback_cache_root
+        recorder_app.PLAYBACK_CACHE_MAX_BYTES = self.original_playback_cache_max_bytes
         self.root.cleanup()
 
     def test_lists_and_serves_supported_recordings(self):
@@ -164,6 +487,136 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.assertEqual(response.data, b"RIFF")
         self.assertEqual(response.mimetype, "audio/wav")
         response.close()
+
+    def test_converts_aiff_for_browser_playback(self):
+        recording = Path(self.root.name, "track.aiff")
+        recorder = AiffRecorder(recording, 48000, 1, 16)
+        recorder.write(b"\x34\x12")
+        recorder.close()
+
+        response = self.client.get("/api/recordings/playback?path=track.aiff")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "audio/wav")
+        self.assertEqual(response.data[:4], b"RIFF")
+        self.assertEqual(response.data[44:], b"\x34\x12")
+        response.close()
+
+    def test_persists_discogs_side_capture_context(self):
+        recording = Path(self.root.name, "side-a.flac")
+        context = recorder_app._normalize_discogs_context(
+            {
+                "release_id": 123,
+                "mode": "side",
+                "side": "A",
+                "tracks": [
+                    {
+                        "position": "A1",
+                        "title": "First Track",
+                        "artist": "Artist",
+                        "duration": "3:45",
+                        "duration_seconds": 225,
+                        "side": "A",
+                        "medium": "",
+                    },
+                    {
+                        "position": "A2",
+                        "title": "Second Track",
+                        "artist": "Artist",
+                        "duration": "4:00",
+                        "duration_seconds": 240,
+                        "side": "A",
+                        "medium": "",
+                    },
+                ],
+            }
+        )
+
+        recorder_app._write_recording_metadata(
+            recording,
+            {"release_title": "An Album", "discogs_side": "A"},
+            context,
+        )
+
+        metadata = recorder_app._read_recording_metadata(recording)
+        self.assertEqual(metadata["discogs"]["mode"], "side")
+        self.assertEqual(metadata["discogs"]["tracks"][1]["duration_seconds"], 240)
+        self.assertEqual(metadata["discogs_side"], "A")
+
+    def test_removes_aiff_playback_cache_when_recording_changes(self):
+        recording = Path(self.root.name, "track.aiff")
+        recorder = AiffRecorder(recording, 48000, 1, 16)
+        recorder.write(b"\x34\x12")
+        recorder.close()
+
+        self.client.get("/api/recordings/playback?path=track.aiff").close()
+        self.assertEqual(len(list(recorder_app.PLAYBACK_CACHE_ROOT.glob("*.wav"))), 1)
+
+        renamed = self.client.patch(
+            "/api/recordings",
+            json={"path": "track.aiff", "filename": "renamed.aiff"},
+        )
+        self.assertEqual(renamed.status_code, 200)
+        self.assertFalse(list(recorder_app.PLAYBACK_CACHE_ROOT.glob("*.wav")))
+
+        self.client.get("/api/recordings/playback?path=renamed.aiff").close()
+        deleted = self.client.delete("/api/recordings", json={"path": "renamed.aiff"})
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(list(recorder_app.PLAYBACK_CACHE_ROOT.glob("*.wav")))
+
+    def test_bounds_aiff_playback_cache_size(self):
+        recorder_app.PLAYBACK_CACHE_MAX_BYTES = 1
+        for name in ("first", "second"):
+            recording = Path(self.root.name, f"{name}.aiff")
+            recorder = AiffRecorder(recording, 48000, 1, 16)
+            recorder.write(b"\x34\x12")
+            recorder.close()
+            self.client.get(f"/api/recordings/playback?path={name}.aiff").close()
+
+        cached = list(recorder_app.PLAYBACK_CACHE_ROOT.glob("*.wav"))
+        self.assertEqual(len(cached), 1)
+        self.assertGreater(cached[0].stat().st_size, recorder_app.PLAYBACK_CACHE_MAX_BYTES)
+
+    def test_converts_recording_and_copies_metadata(self):
+        recording = Path(self.root.name, "track.aiff")
+        recorder = AiffRecorder(recording, 48000, 1, 16)
+        recorder.write(b"\x00\x00" * 4800)
+        recorder.close()
+        sidecar = recorder_app._recording_metadata_path(recording)
+        sidecar.write_text(json.dumps({"title": "Converted Track"}))
+
+        converted = self.client.post(
+            "/api/recordings/convert",
+            json={"path": "track.aiff", "format": "mp3"},
+        )
+
+        target = Path(self.root.name, "track.mp3")
+        self.assertEqual(converted.status_code, 200)
+        self.assertEqual(converted.json["path"], "track.mp3")
+        self.assertTrue(target.read_bytes().startswith((b"ID3", b"\xff")))
+        self.assertEqual(
+            json.loads(recorder_app._recording_metadata_path(target).read_text()),
+            {"title": "Converted Track"},
+        )
+
+    def test_uses_docker_ffmpeg_when_host_ffmpeg_is_unavailable(self):
+        recording = Path(self.root.name, "track.aiff")
+        recording.write_bytes(b"FORM")
+        temporary = Path(self.root.name, ".track.tmp.mp3")
+
+        with patch(
+            "app.shutil.which",
+            side_effect=lambda command: "/usr/bin/docker" if command == "docker" else None,
+        ):
+            command = recorder_app._ffmpeg_conversion_command(
+                recording, temporary, "mp3"
+            )
+
+        self.assertEqual(command[:2], ["docker", "run"])
+        self.assertIn("docker-audio-recorder", command)
+        self.assertIn("ffmpeg", command)
+        self.assertIn("/recordings/track.aiff", command)
+        self.assertIn("/recordings/.track.tmp.mp3", command)
 
     def test_rejects_path_traversal_and_symlinks(self):
         Path(self.root.name, "track.wav").write_bytes(b"RIFF")
@@ -203,9 +656,9 @@ class RecordingLibraryApiTests(unittest.TestCase):
         )
 
         self.assertEqual(renamed.status_code, 200)
-        self.assertEqual(renamed.json["path"], "album/new_title.wav")
+        self.assertEqual(renamed.json["path"], "album/new title.wav")
         self.assertFalse(recording.exists())
-        self.assertTrue((album / "new_title.wav").exists())
+        self.assertTrue((album / "new title.wav").exists())
 
     def test_rejects_unsafe_conflicting_or_active_renames(self):
         recording = Path(self.root.name, "track.aiff")
@@ -278,6 +731,50 @@ class RecordingLibraryApiTests(unittest.TestCase):
             recorder_app._normalize_recording_metadata({"year": "25"})
         with self.assertRaisesRegex(ValueError, "must be an object"):
             recorder_app._normalize_recording_metadata("title")
+
+    def test_builds_release_track_filename_from_metadata(self):
+        metadata = recorder_app._normalize_recording_metadata(
+            {
+                "artist": "Artist",
+                "release_title": "An Album",
+                "release_type": "album",
+                "catalog_number": "CAT 42",
+                "release_year": "2026",
+                "track_position": "01",
+                "track_artist": "Artist",
+                "title": "Opening Track",
+                "discogs_release_id": "12345",
+            }
+        )
+
+        filename, file_format = recorder_app._recording_filename_from_request(
+            {"filename_template": "release_track"},
+            metadata,
+            "flac",
+        )
+
+        self.assertEqual(file_format, "flac")
+        self.assertEqual(
+            filename,
+            "Artist - An Album (CAT 42, 2026)/01. Artist - Opening Track.flac",
+        )
+        self.assertTrue(
+            Path(
+                self.root.name,
+                "Artist - An Album (CAT 42, 2026)",
+            ).is_dir()
+        )
+
+    def test_status_reports_recording_start_timestamp(self):
+        recorder_app.wav_recorder = SimpleNamespace(path="recording.aiff")
+        recorder_app.is_recording = True
+        recorder_app.recording_started_at = 1_700_000_000.0
+
+        status = self.client.get("/api/status")
+
+        self.assertEqual(status.status_code, 200)
+        self.assertTrue(status.json["recording"])
+        self.assertEqual(status.json["recording_started_at"], 1_700_000_000.0)
 
 
 if __name__ == "__main__":

@@ -8,19 +8,29 @@ import time
 import math
 import json
 import fcntl
+import hashlib
 import queue as queue_module
+import shutil
+import tempfile
 from collections import deque
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from pathlib import Path, PurePosixPath
 
 from flask import Flask, render_template, request, jsonify, Response, send_file
 from audio_recorder.recording import (
     AiffRecorder,
+    convert_aiff_to_wav,
     FlacRecorder,
+    Mp3Recorder,
     WavRecorder,
     clean_recording_filename,
+    FILENAME_TEMPLATES,
     get_audio_formats,
     normalize_file_format as _normalize_file_format,
+    render_recording_filename_template,
     resolve_recording_path,
     wav_header as _wav_header,
 )
@@ -30,6 +40,7 @@ from audio_recorder.hardware import (
     parse_input_source,
     read_capture_hwcaps,
 )
+from audio_recorder.discogs import DiscogsClient, DiscogsError
 
 app = Flask(__name__)
 
@@ -43,12 +54,27 @@ record_writer_stop = threading.Event()
 # Serializes capture (re)starts against recording start so a monitor request can
 # never restart arecord underneath a recording.
 engine_lock = threading.RLock()
+playback_cache_lock = threading.Lock()
+recording_conversion_lock = threading.Lock()
 # Temporary A/B: record with standalone `arecord -t wav` (no monitor pipe/fan-out).
 RECORD_ONLY_MODE = False
 direct_record_process = None
 direct_record_path = None
 
-RECORDINGS_ROOT = "/app/recordings/"
+RECORDINGS_ROOT = os.environ.get("RECORDINGS_ROOT", "/app/recordings/")
+PLAYBACK_CACHE_ROOT = Path(
+    os.environ.get(
+        "PLAYBACK_CACHE_ROOT",
+        os.path.join(tempfile.gettempdir(), "docker-audio-recorder-playback"),
+    )
+)
+PLAYBACK_CACHE_MAX_BYTES = int(
+    os.environ.get("PLAYBACK_CACHE_MAX_BYTES", 512 * 1024 * 1024)
+)
+DISCOGS_API_URL = os.environ.get("DISCOGS_API_URL", "https://api.discogs.com")
+DISCOGS_ANONYMOUS_MAX_REQUESTS = 20
+DISCOGS_ANONYMOUS_WINDOW_S = 60
+DISCOGS_CACHE_TTL_S = 300
 
 # Ensure directories are initialized immediately on boot
 Path(RECORDINGS_ROOT).mkdir(parents=True, exist_ok=True)
@@ -89,6 +115,80 @@ def get_host_machine_name():
         return None
     return host_name or None
 
+
+def _discogs_client():
+    """Create a request-scoped client so configuration can be rotated in place."""
+    return DiscogsClient(os.environ.get("DISCOGS_TOKEN"), DISCOGS_API_URL)
+
+
+discogs_rate_lock = threading.Lock()
+discogs_anonymous_requests = deque()
+discogs_cache_lock = threading.Lock()
+discogs_cache = {}
+
+
+def _discogs_token_configured():
+    return bool(os.environ.get("DISCOGS_TOKEN", "").strip())
+
+
+def _reserve_discogs_anonymous_request():
+    """Reserve one conservative anonymous Discogs request from the rolling budget."""
+    now = time.monotonic()
+    with discogs_rate_lock:
+        while (
+            discogs_anonymous_requests
+            and now - discogs_anonymous_requests[0] >= DISCOGS_ANONYMOUS_WINDOW_S
+        ):
+            discogs_anonymous_requests.popleft()
+        if len(discogs_anonymous_requests) >= DISCOGS_ANONYMOUS_MAX_REQUESTS:
+            return False
+        discogs_anonymous_requests.append(now)
+        return True
+
+
+def _discogs_cache_get(key):
+    now = time.monotonic()
+    with discogs_cache_lock:
+        cached = discogs_cache.get(key)
+        if cached is None:
+            return None
+        expires_at, value = cached
+        if expires_at <= now:
+            del discogs_cache[key]
+            return None
+        return value
+
+
+def _discogs_cache_put(key, value):
+    with discogs_cache_lock:
+        if len(discogs_cache) >= 100:
+            expired = [
+                cache_key
+                for cache_key, (expires_at, _) in discogs_cache.items()
+                if expires_at <= time.monotonic()
+            ]
+            for cache_key in expired:
+                del discogs_cache[cache_key]
+        if len(discogs_cache) >= 100:
+            del discogs_cache[next(iter(discogs_cache))]
+        discogs_cache[key] = (time.monotonic() + DISCOGS_CACHE_TTL_S, value)
+
+
+def _discogs_lookup(cache_key, lookup):
+    """Use cached Discogs results before spending the anonymous request budget."""
+    cached = _discogs_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    if not _discogs_token_configured() and not _reserve_discogs_anonymous_request():
+        raise DiscogsError(
+            "Anonymous Discogs lookup limit reached; try again shortly or configure DISCOGS_TOKEN",
+            429,
+        )
+    value = lookup()
+    _discogs_cache_put(cache_key, value)
+    return value
+
+
 # Per-client monitor queues. A shared queue made multi-device listening warble
 # (each consumer stole alternating PCM chunks).
 monitor_listeners_lock = threading.Lock()
@@ -100,6 +200,7 @@ audio_reader_thread = None
 audio_router_thread = None
 arecord_stderr_thread = None
 is_recording = False
+recording_started_at = None
 recorder_log = []
 # Leftover PCM bytes when a read is not a multiple of the frame size (e.g. 24-bit).
 pcm_read_leftover = b""
@@ -660,8 +761,45 @@ RECORDING_MEDIA_TYPES = {
     ".aiff": "audio/aiff",
     ".wav": "audio/wav",
     ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
 }
-RECORDING_METADATA_FIELDS = ("title", "artist", "album", "year")
+CONVERSION_FORMATS = {
+    "flac": ("-c:a", "flac"),
+    "mp3": ("-c:a", "libmp3lame", "-b:a", "320k"),
+}
+RECORDING_METADATA_FIELDS = (
+    "title",
+    "artist",
+    "album",
+    "year",
+    "release_title",
+    "release_type",
+    "catalog_number",
+    "release_year",
+    "disc_number",
+    "disc_total",
+    "track_position",
+    "track_total",
+    "track_artist",
+    "discogs_release_id",
+    "discogs_track_id",
+    "discogs_side",
+)
+RECORDING_METADATA_SHORT_FIELDS = {
+    "disc_number",
+    "disc_total",
+    "track_position",
+    "track_total",
+    "discogs_side",
+}
+DISCOGS_CONTEXT_TRACK_FIELDS = (
+    "position",
+    "title",
+    "artist",
+    "duration",
+    "side",
+    "medium",
+)
 
 
 def _recordings_root_path():
@@ -726,11 +864,111 @@ def _normalize_recording_metadata(metadata):
         value = value.strip()
         if len(value) > 200:
             raise ValueError(f"Metadata {field} is too long (maximum 200 characters)")
-        if field == "year" and value and (len(value) != 4 or not value.isdigit()):
-            raise ValueError("Metadata year must be a four-digit year")
+        if field in ("year", "release_year") and value and (len(value) != 4 or not value.isdigit()):
+            raise ValueError(f"Metadata {field} must be a four-digit year")
+        if field in RECORDING_METADATA_SHORT_FIELDS and len(value) > 32:
+            raise ValueError(f"Metadata {field} is too long (maximum 32 characters)")
         if value:
             normalized[field] = value
     return normalized
+
+
+def _normalize_discogs_context(context):
+    """Validate metadata retained for future non-destructive split planning."""
+    if context is None:
+        return None
+    if not isinstance(context, dict):
+        raise ValueError("Discogs recording context must be an object")
+
+    mode = context.get("mode")
+    if mode not in ("release", "side", "track"):
+        raise ValueError("Discogs recording context has an invalid mode")
+    release_id = context.get("release_id")
+    if not isinstance(release_id, int) or release_id < 1:
+        raise ValueError("Discogs recording context has an invalid release ID")
+    side = context.get("side", "")
+    if not isinstance(side, str) or len(side.strip()) > 32:
+        raise ValueError("Discogs recording context has an invalid side")
+    tracks = context.get("tracks")
+    if not isinstance(tracks, list) or not tracks or len(tracks) > 99:
+        raise ValueError("Discogs recording context must include between 1 and 99 tracks")
+    if mode == "track" and len(tracks) != 1:
+        raise ValueError("A track recording context must include exactly one track")
+
+    normalized_tracks = []
+    for track in tracks:
+        if not isinstance(track, dict):
+            raise ValueError("Discogs recording context has an invalid track")
+        normalized_track = {}
+        for field in DISCOGS_CONTEXT_TRACK_FIELDS:
+            value = track.get(field, "")
+            if value is None:
+                value = ""
+            if not isinstance(value, str) or len(value.strip()) > 200:
+                raise ValueError(f"Discogs recording context has an invalid {field}")
+            normalized_track[field] = value.strip()
+        duration_seconds = track.get("duration_seconds")
+        if duration_seconds is not None and (
+            not isinstance(duration_seconds, int) or duration_seconds < 0
+        ):
+            raise ValueError("Discogs recording context has an invalid track duration")
+        normalized_track["duration_seconds"] = duration_seconds
+        normalized_tracks.append(normalized_track)
+
+    return {
+        "release_id": release_id,
+        "mode": mode,
+        "side": side.strip(),
+        "tracks": normalized_tracks,
+    }
+
+
+def _template_metadata(metadata):
+    """Provide release/track naming aliases while accepting legacy sidecars."""
+    values = dict(metadata)
+    values.setdefault("release_title", values.get("album", ""))
+    values.setdefault("release_year", values.get("year", ""))
+    values.setdefault("track_artist", values.get("artist", ""))
+    return values
+
+
+def _recording_filename_from_request(payload, metadata, file_format):
+    """Return a validated recording path for manual or metadata-template naming."""
+    requested_filename = payload.get("filename", "")
+    if requested_filename is None:
+        requested_filename = ""
+    if not isinstance(requested_filename, str):
+        raise ValueError("Filename must be a string")
+
+    template_id = payload.get("filename_template", "manual")
+    if not isinstance(template_id, str):
+        raise ValueError("Filename template must be a string")
+    if template_id == "manual":
+        source = requested_filename
+    elif template_id == "timestamp":
+        source = ""
+    elif template_id == "release":
+        source = render_recording_filename_template(
+            FILENAME_TEMPLATES["release"], _template_metadata(metadata)
+        )
+    elif template_id == "release_track":
+        source = render_recording_filename_template(
+            FILENAME_TEMPLATES["release_track"], _template_metadata(metadata)
+        )
+    elif template_id == "release_side":
+        source = render_recording_filename_template(
+            FILENAME_TEMPLATES["release_side"], _template_metadata(metadata)
+        )
+    elif template_id == "custom":
+        custom_template = payload.get("filename_template_value", "")
+        source = render_recording_filename_template(
+            custom_template, _template_metadata(metadata)
+        )
+    else:
+        raise ValueError("Unsupported filename template")
+
+    filename, file_format = clean_recording_filename(source, file_format)
+    return resolve_recording_path(filename, RECORDINGS_ROOT), file_format
 
 
 def _read_recording_metadata(recording):
@@ -738,14 +976,23 @@ def _read_recording_metadata(recording):
     if not sidecar.is_file() or sidecar.is_symlink():
         return {}
     try:
-        return _normalize_recording_metadata(json.loads(sidecar.read_text(encoding="utf-8")))
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        metadata = _normalize_recording_metadata(payload)
+        if "discogs" in payload:
+            discogs_context = _normalize_discogs_context(payload["discogs"])
+            if discogs_context is not None:
+                metadata["discogs"] = discogs_context
+        return metadata
     except (OSError, ValueError, json.JSONDecodeError) as e:
         _log(f"Ignoring invalid metadata sidecar {sidecar}: {e}")
         return {}
 
 
-def _write_recording_metadata(recording, metadata):
+def _write_recording_metadata(recording, metadata, discogs_context=None):
     sidecar = _recording_metadata_path(recording)
+    metadata = dict(metadata)
+    if discogs_context is not None:
+        metadata["discogs"] = discogs_context
     if not metadata:
         return
     temporary = sidecar.with_name(f".{sidecar.name}.tmp")
@@ -806,6 +1053,150 @@ def list_recordings():
     return sorted(recordings, key=lambda recording: recording["modified_at"], reverse=True)
 
 
+def _playback_cache_path(recording):
+    """Return the cache path for an AIFF recording's browser-safe WAV."""
+    stat = recording.stat()
+    fingerprint = hashlib.sha256(
+        f"{recording}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")
+    ).hexdigest()
+    return PLAYBACK_CACHE_ROOT / f"{fingerprint}.wav"
+
+
+def _trim_playback_cache(keep):
+    """Keep the AIFF playback cache within its configured size limit."""
+    cache_files = sorted(
+        (
+            path
+            for path in PLAYBACK_CACHE_ROOT.glob("*.wav")
+            if path.is_file() and not path.is_symlink()
+        ),
+        key=lambda path: path.stat().st_mtime_ns,
+    )
+    total = sum(path.stat().st_size for path in cache_files)
+    for path in cache_files:
+        if total <= PLAYBACK_CACHE_MAX_BYTES:
+            break
+        if path == keep:
+            continue
+        size = path.stat().st_size
+        path.unlink()
+        total -= size
+
+
+def _remove_browser_playback_cache(recording):
+    """Discard an AIFF playback cache entry before its source is changed."""
+    if recording.suffix.lower() not in (".aif", ".aiff"):
+        return
+    try:
+        cached = _playback_cache_path(recording)
+    except OSError:
+        return
+    with playback_cache_lock:
+        cached.unlink(missing_ok=True)
+
+
+def _browser_playback_file(recording):
+    """Return a browser-safe file for Library playback, caching AIFF as WAV."""
+    if recording.suffix.lower() not in (".aif", ".aiff"):
+        return recording, RECORDING_MEDIA_TYPES[recording.suffix.lower()]
+
+    cached = _playback_cache_path(recording)
+    with playback_cache_lock:
+        if not cached.exists():
+            convert_aiff_to_wav(recording, cached)
+        cached.touch()
+        _trim_playback_cache(cached)
+    return cached, "audio/wav"
+
+
+def _conversion_target_path(recording, target_format):
+    """Return a collision-free sibling path for a converted recording."""
+    if recording.suffix.lower() == f".{target_format}":
+        raise ValueError(f"Recording is already {target_format.upper()}")
+    candidate = recording.with_suffix(f".{target_format}")
+    suffix = 0
+    while candidate.exists():
+        suffix += 1
+        candidate = recording.with_name(
+            f"{recording.stem}_{suffix}.{target_format}"
+        )
+    return candidate
+
+
+def _ffmpeg_conversion_command(recording, temporary, target_format):
+    """Build a native FFmpeg command or a Docker-backed local fallback."""
+    codec_args = CONVERSION_FORMATS[target_format]
+    if shutil.which("ffmpeg"):
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(recording),
+            *codec_args,
+            "-y",
+            str(temporary),
+        ]
+
+    if not shutil.which("docker"):
+        raise RuntimeError(
+            "FFmpeg is unavailable; install it locally or make Docker available"
+        )
+    root = _recordings_root_path()
+    source_relative = recording.relative_to(root).as_posix()
+    target_relative = temporary.relative_to(root).as_posix()
+    image = os.environ.get("FFMPEG_DOCKER_IMAGE", "docker-audio-recorder")
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--user",
+        f"{os.getuid()}:{os.getgid()}",
+        "-v",
+        f"{root}:/recordings",
+        image,
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        f"/recordings/{source_relative}",
+        *codec_args,
+        "-y",
+        f"/recordings/{target_relative}",
+    ]
+
+
+def _convert_recording(recording, target_format):
+    """Convert one completed recording atomically and retain its sidecar."""
+    target = _conversion_target_path(recording, target_format)
+    temporary = target.with_name(f".{target.stem}.tmp{target.suffix}")
+    try:
+        command = _ffmpeg_conversion_command(recording, temporary, target_format)
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3600,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(f"Conversion failed: {e}") from e
+    if completed.returncode:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Conversion failed: {completed.stderr.strip() or completed.returncode}"
+        )
+    temporary.replace(target)
+    source_metadata = _recording_metadata_path(recording)
+    if source_metadata.is_file() and not source_metadata.is_symlink():
+        shutil.copy2(source_metadata, _recording_metadata_path(target))
+    return target
+
+
 def _stop_capture_process_only():
     """Stop shared monitor arecord without touching an in-progress file recorder."""
     global arecord_process
@@ -825,7 +1216,7 @@ def _stop_capture_process_only():
 
 def start_recording(filename, file_format="aiff"):
     """Start PCM file recording from shared arecord (WAV or AIFF)."""
-    global wav_recorder, samplerate, channels, is_recording, bitdepth
+    global wav_recorder, samplerate, channels, is_recording, bitdepth, recording_started_at
     global record_write_queue, record_writer_thread, record_writer_stop
 
     file_format = _normalize_file_format(file_format)
@@ -848,6 +1239,8 @@ def start_recording(filename, file_format="aiff"):
             wav_recorder = AiffRecorder(filepath, samplerate, channels, bitdepth)
         elif file_format == "flac":
             wav_recorder = FlacRecorder(filepath, samplerate, channels, bitdepth)
+        elif file_format == "mp3":
+            wav_recorder = Mp3Recorder(filepath, samplerate, channels, bitdepth)
         else:
             wav_recorder = WavRecorder(filepath, samplerate, channels, bitdepth)
     except Exception as e:
@@ -865,6 +1258,7 @@ def start_recording(filename, file_format="aiff"):
     record_writer_thread.start()
 
     is_recording = True
+    recording_started_at = time.time()
     alsa_fmt, _ = get_audio_formats(bitdepth)
     label = file_format.upper()
     _log(
@@ -885,7 +1279,7 @@ def start_recording(filename, file_format="aiff"):
 
 def _start_direct_arecord_wav(filename):
     """Standalone arecord→WAV (same as CLI). Stops monitor engine for exclusive hw:."""
-    global direct_record_process, direct_record_path, is_recording
+    global direct_record_process, direct_record_path, is_recording, recording_started_at
     global samplerate, bitdepth, channels
 
     if card is None or device is None:
@@ -929,9 +1323,11 @@ def _start_direct_arecord_wav(filename):
 
     direct_record_path = filepath
     is_recording = True
+    recording_started_at = time.time()
     time.sleep(0.05)
     if direct_record_process.poll() is not None:
         is_recording = False
+        recording_started_at = None
         direct_record_process = None
         return {"status": "error", "message": "arecord exited immediately", "path": filepath}
 
@@ -952,7 +1348,7 @@ def _start_direct_arecord_wav(filename):
 
 def stop_recording():
     """Stop WAV recording. RECORD_ONLY_MODE: SIGINT arecord so it finalizes the WAV."""
-    global wav_recorder, is_recording
+    global wav_recorder, is_recording, recording_started_at
     global record_write_queue, record_writer_thread, record_writer_stop
 
     if RECORD_ONLY_MODE:
@@ -962,6 +1358,7 @@ def stop_recording():
         return {"status": "error", "message": "No active recording found"}
 
     is_recording = False
+    recording_started_at = None
     _log("Stopping recording (finalizing WAV)...")
 
     rec = wav_recorder
@@ -994,12 +1391,13 @@ def stop_recording():
 
 
 def _stop_direct_arecord_wav():
-    global direct_record_process, direct_record_path, is_recording
+    global direct_record_process, direct_record_path, is_recording, recording_started_at
 
     if not direct_record_process and not is_recording:
         return {"status": "error", "message": "No active recording found"}
 
     is_recording = False
+    recording_started_at = None
     proc = direct_record_process
     path = direct_record_path
     direct_record_process = None
@@ -1215,6 +1613,7 @@ def index():
 def api_status():
     return jsonify({
         "recording": _recording_active(),
+        "recording_started_at": recording_started_at if _recording_active() else None,
         "record_only": RECORD_ONLY_MODE,
         "sink_monitor": bool(
             sink_monitor_enabled
@@ -1460,6 +1859,87 @@ def api_logs():
     return jsonify({"logs": recorder_log[-50:]})
 
 
+@app.route("/api/discogs/status")
+def api_discogs_status():
+    """Tell the UI whether the optional Discogs import is configured."""
+    configured = _discogs_token_configured()
+    return jsonify(
+        {
+            "configured": configured,
+            "available": True,
+            "anonymous_limit": None if configured else DISCOGS_ANONYMOUS_MAX_REQUESTS,
+        }
+    )
+
+
+@app.route("/api/discogs/search")
+def api_discogs_search():
+    """Search Discogs releases through the server-side token."""
+    query = request.args.get("q", "")
+    if not isinstance(query, str) or not query.strip():
+        return jsonify({"error": "Discogs search query is required"}), 400
+    if len(query) > 200:
+        return jsonify({"error": "Discogs search query is too long"}), 400
+    query = query.strip()
+    try:
+        results = _discogs_lookup(
+            ("search", query.casefold()),
+            lambda: _discogs_client().search_releases(query),
+        )
+    except DiscogsError as error:
+        return jsonify({"error": str(error)}), error.status
+    return jsonify({"results": results})
+
+
+@app.route("/api/discogs/releases/<int:release_id>")
+def api_discogs_release(release_id):
+    """Return one Discogs release and its track metadata."""
+    try:
+        release = _discogs_lookup(
+            ("release", release_id),
+            lambda: _discogs_client().get_release(release_id),
+        )
+    except DiscogsError as error:
+        return jsonify({"error": str(error)}), error.status
+    return jsonify({"release": release})
+
+
+@app.route("/api/discogs/releases/<int:release_id>/thumbnail")
+def api_discogs_thumbnail(release_id):
+    """Proxy a validated Discogs release thumbnail for the local UI."""
+    try:
+        release = _discogs_lookup(
+            ("release", release_id),
+            lambda: _discogs_client().get_release(release_id),
+        )
+    except DiscogsError as error:
+        return jsonify({"error": str(error)}), error.status
+
+    thumbnail = release.get("thumbnail")
+    parsed = urlparse(thumbnail) if isinstance(thumbnail, str) else None
+    if (
+        not parsed
+        or parsed.scheme != "https"
+        or not parsed.hostname
+        or not parsed.hostname.endswith(".discogs.com")
+    ):
+        return jsonify({"error": "Discogs release has no thumbnail"}), 404
+    try:
+        image_request = Request(
+            thumbnail,
+            headers={"User-Agent": "docker-audio-recorder/1.0"},
+        )
+        with urlopen(image_request, timeout=10) as response:
+            image = response.read(2 * 1024 * 1024 + 1)
+            content_type = response.headers.get_content_type()
+    except (HTTPError, URLError, TimeoutError, OSError) as error:
+        _log(f"Failed to load Discogs thumbnail for {release_id}: {error}")
+        return jsonify({"error": "Failed to load Discogs thumbnail"}), 502
+    if len(image) > 2 * 1024 * 1024 or not content_type.startswith("image/"):
+        return jsonify({"error": "Discogs thumbnail is invalid"}), 502
+    return Response(image, mimetype=content_type)
+
+
 @app.route("/api/recordings")
 def api_list_recordings():
     """List recordings available for playback and management."""
@@ -1487,6 +1967,64 @@ def api_recording_file():
     )
 
 
+@app.route("/api/recordings/playback")
+def api_recording_playback():
+    """Serve a completed recording in a format browsers can seek and play."""
+    try:
+        recording = _recording_library_path(request.args.get("path"))
+        playback_file, media_type = _browser_playback_file(recording)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except OSError as e:
+        _log(f"Failed to prepare playback for {request.args.get('path')}: {e}")
+        return jsonify({"error": "Failed to prepare recording playback"}), 500
+
+    if playback_file.stat().st_size <= 44:
+        return jsonify({"error": "Recording contains no audio data"}), 422
+    return send_file(
+        playback_file,
+        mimetype=media_type,
+        as_attachment=False,
+        download_name=recording.with_suffix(".wav").name
+        if playback_file != recording
+        else recording.name,
+        conditional=True,
+    )
+
+
+@app.route("/api/recordings/convert", methods=["POST"])
+def api_convert_recording():
+    """Convert one completed Library recording to FLAC or MP3."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        recording = _recording_library_path(payload.get("path"))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+
+    target_format = payload.get("format")
+    if target_format not in CONVERSION_FORMATS:
+        return jsonify({"error": "Unsupported conversion format"}), 400
+    if recording == _active_recording_path():
+        return jsonify({"error": "Cannot convert the active recording"}), 409
+
+    try:
+        with recording_conversion_lock:
+            target = _convert_recording(recording, target_format)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except RuntimeError as e:
+        _log(f"Failed to convert {recording}: {e}")
+        return jsonify({"error": str(e)}), 500
+
+    relative_path = target.relative_to(_recordings_root_path()).as_posix()
+    _log(f"Recording converted → {relative_path}")
+    return jsonify({"status": "ok", "path": relative_path})
+
+
 @app.route("/api/recordings", methods=["DELETE"])
 def api_delete_recording():
     """Delete a completed, validated recording."""
@@ -1502,6 +2040,7 @@ def api_delete_recording():
         return jsonify({"error": "Cannot delete the active recording"}), 409
 
     try:
+        _remove_browser_playback_cache(recording)
         recording.unlink()
         _recording_metadata_path(recording).unlink(missing_ok=True)
     except OSError as e:
@@ -1530,6 +2069,7 @@ def api_rename_recording():
         return jsonify({"error": "Cannot rename the active recording"}), 409
 
     try:
+        _remove_browser_playback_cache(recording)
         recording.rename(target)
         source_metadata = _recording_metadata_path(recording)
         if source_metadata.exists():
@@ -1563,19 +2103,14 @@ def _api_start():
     file_format = _normalize_file_format(payload.get("format", "aiff"))
     try:
         metadata = _normalize_recording_metadata(payload.get("metadata"))
+        discogs_context = _normalize_discogs_context(payload.get("discogs_context"))
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    requested_filename = payload.get("filename", "")
-    if requested_filename is None:
-        requested_filename = ""
-    if not isinstance(requested_filename, str):
-        return jsonify({"error": "Filename must be a string"}), 400
     try:
-        filename, file_format = clean_recording_filename(
-            requested_filename, file_format
+        filename, file_format = _recording_filename_from_request(
+            payload, metadata, file_format
         )
-        filename = resolve_recording_path(filename, RECORDINGS_ROOT)
     except (ValueError, OSError) as e:
         return jsonify({"error": str(e)}), 400
 
@@ -1600,7 +2135,7 @@ def _api_start():
 
     recording_path = _recordings_root_path() / filename
     try:
-        _write_recording_metadata(recording_path, metadata)
+        _write_recording_metadata(recording_path, metadata, discogs_context)
     except OSError as e:
         _log(f"Failed to save recording metadata: {e}")
         return jsonify({"error": "Failed to save recording metadata"}), 500
@@ -1610,7 +2145,12 @@ def _api_start():
         _recording_metadata_path(recording_path).unlink(missing_ok=True)
     status = "recording" if result["status"] == "success" else "error"
     code = 200 if status == "recording" else 500
-    return jsonify({"status": status, "filename": filename, **result}), code
+    return jsonify({
+        "status": status,
+        "filename": filename,
+        "recording_started_at": recording_started_at if status == "recording" else None,
+        **result,
+    }), code
 
 
 @app.route("/api/stop", methods=["POST"])

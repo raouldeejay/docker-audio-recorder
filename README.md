@@ -46,7 +46,7 @@ The page follows the device light/dark preference by default; use the
 
 ### Interface structure
 
-The responsive app shell has four destinations: **Dashboard** (recording and
+The responsive app shell has four destinations: **Recording** (recording and
 meters), **Monitor** (quality selector and one play/stop control), **Library**
 (a folder-based explorer for compact browsing, playback, downloads, renames,
 and deletion of completed recordings), and **Settings**
@@ -61,16 +61,38 @@ sidecar next to each recording (`<recording>.aiff.json` or
 `<recording>.wav.json`). Sidecars move with renamed recordings and are removed
 when recordings are deleted.
 
+Recording names preserve spaces, Unicode, and punctuation while still rejecting
+path traversal. Choose a manual path or a metadata template: the built-in
+release/track template groups a release in one folder and names each track from
+release artist/title, catalogue number, year, disc, track, and artist metadata.
+The metadata model also stores Discogs release and track IDs.
+
+Set `DISCOGS_TOKEN` in the Compose environment for the optional Discogs release
+search. The token stays server-side; without one, the app uses a cached,
+20-request-per-minute anonymous fallback. Selecting a release and track fills
+the recording metadata and release/track filename template.
+
+For a release with multiple tracks on a side, select **Record a release side**:
+the recording uses a release/side filename and retains the ordered Discogs
+track list and durations in its sidecar. A one-track side automatically uses
+full track metadata; **Record one track** does the same for any selected
+track. These sidecars are a reversible plan for a future lossless split or
+timing adjustment—the current recorder never splits or re-encodes capture
+audio. Sides are detected only from lettered positions such as `A1` and `B2`;
+numeric positions such as `2-03` are retained as multi-disc metadata.
+
 AIFF and WAV are written as PCM directly from the shared capture router. FLAC
-is also available as a lossless compressed option and is encoded by FFmpeg from
-that same PCM stream.
+(lossless) and 320 kbps MP3 are encoded by FFmpeg from that same PCM stream.
+The Library can also convert completed recordings to FLAC or MP3 while
+retaining their metadata sidecar.
 
 ### Playback policy
 
-Only one Library recording can play at a time. Starting a Library playback
-suspends the browser's live monitor stream and restores the same monitor
-quality when the recording ends or is paused. This avoids competing audio
-output and releases the live stream connection while it is not audible.
+Only one Library recording can play at a time. Its player includes play/pause,
+elapsed time, and a seekable progress bar. Starting Library playback suspends
+the browser's live monitor stream and restores the same monitor quality when
+the recording ends or is paused. This avoids competing audio output and
+releases the live stream connection while it is not audible.
 
 Navigation, theming, and monitor UI wiring are native ES modules in
 `static/js/`; the streaming PCM implementation remains in the page while it is
@@ -160,13 +182,13 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Browse, play, download, and delete completed recordings in the **Library** view
 - [x] Basic metadata support (title, artist, album, year)
 - [x] FLAC recording (lossless compressed)
-- [ ] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
+- [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [ ] Click and pop identification, with markers placed at detected clicks
 - [ ] Marker export for Audacity (label track) and Ableton Live (locators / warp markers)
 - [ ] Waveform display of the live input and finished recordings
 - [ ] Suggested auto-splitting into tracks based on Discogs release info (track durations), with manual adjustment before splitting
-- [ ] Audio format conversion (MP3, FLAC)
+- [x] Convert completed Library recordings to FLAC or MP3
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration

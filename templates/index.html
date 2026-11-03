@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>Docker Audio Recorder</title>
+    <link id="appFavicon" rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/shoelace/themes/light.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='vendor/shoelace/themes/dark.css') }}">
     <script>
@@ -90,6 +91,20 @@
             stroke-linecap: round;
             stroke-linejoin: round;
             stroke-width: 1.8;
+        }
+
+        .app-brand.is-recording svg {
+            animation: record-spin 2.4s linear infinite;
+        }
+
+        @keyframes record-spin {
+            to { transform: rotate(360deg); }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .app-brand.is-recording svg {
+                animation: none;
+            }
         }
 
         .machine-name {
@@ -275,6 +290,48 @@
             color: var(--sl-color-neutral-600);
             font-size: 0.85rem;
             line-height: 1.4;
+        }
+
+        .recording-elapsed {
+            min-height: 1.2em;
+            color: var(--sl-color-danger-700);
+            font-variant-numeric: tabular-nums;
+            font-weight: 700;
+        }
+
+        .recording-settings-summary {
+            display: grid;
+            gap: 0.35rem;
+            margin-top: 0.75rem;
+            font-size: 0.75rem;
+        }
+
+        .recording-settings-row {
+            display: grid;
+            grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+            gap: 0.35rem;
+        }
+
+        .recording-settings-row--format {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
+        .recording-settings-value {
+            min-width: 0;
+            padding: 0.25rem 0.1rem;
+            color: var(--sl-color-neutral-600);
+            font-weight: 400;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            overflow: hidden;
+            overflow-wrap: anywhere;
+        }
+
+        .filename-template-preview {
+            margin: 0.5rem 0 0;
+            color: var(--sl-color-neutral-600);
+            font-size: 0.8rem;
+            overflow-wrap: anywhere;
         }
 
         .sr-only {
@@ -496,7 +553,7 @@
     <nav class="app-nav app-nav--desktop" aria-label="Primary navigation">
         <button class="nav-item is-active" type="button" data-view-target="dashboard" aria-current="page">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
-            <span>Dashboard</span>
+            <span>Recording</span>
         </button>
         <button class="nav-item" type="button" data-view-target="monitor">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14v-2a8 8 0 0 1 16 0v2M4 14v4a2 2 0 0 0 2 2h2v-8H6a2 2 0 0 0-2 2m16 0v4a2 2 0 0 1-2 2h-2v-8h2a2 2 0 0 1 2 2"/></svg>
@@ -545,20 +602,77 @@
                 <span class="record-action__icon" aria-hidden="true"></span>
             </button>
             <span id="recordActionLabel" class="record-action-label">Tap to record</span>
+            <span id="recordingElapsed" class="recording-elapsed" hidden>00:00:00</span>
         </div>
         <div class="recording-setup">
-            <label for="filename">Filename</label>
-            <input id="filename" type="text" placeholder="Leave empty for auto filename">
+            <input id="filenameTemplate" type="hidden" value="manual">
+            <input id="filenameMode" type="hidden" value="manual">
+            <div class="filename-field__header">
+                <label for="filename">Filename</label>
+                <details id="filenameOptions" class="filename-options">
+                    <summary>Naming options</summary>
+                    <div class="filename-options__panel">
+                        <label for="filenameModeSelect">Name this recording as</label>
+                        <select id="filenameModeSelect">
+                            <option value="manual">Manual filename</option>
+                            <option value="timestamp">Auto timestamp</option>
+                            <option value="metadata">Metadata template</option>
+                        </select>
+                    </div>
+                </details>
+            </div>
+            <input id="filename" type="text" placeholder="Generated from the selected template">
+            <p id="filenameTemplatePreview" class="filename-template-preview" aria-live="polite"></p>
+            <section id="discogsImport" class="discogs-import" hidden>
+                <h3>Discogs release reference</h3>
+                <div id="discogsReference" class="discogs-reference" hidden></div>
+                <div class="discogs-import__search">
+                    <input id="discogsQuery" type="search" placeholder="Artist, release, catalogue number"
+                           aria-label="Search Discogs releases">
+                    <button id="discogsSearch" type="button">Search</button>
+                </div>
+                <div id="discogsResults" class="discogs-results" hidden aria-label="Discogs release results"></div>
+                <div id="discogsRecordingType" class="recording-pills" hidden
+                     role="group" aria-label="Recording metadata selection">
+                    <button type="button" data-recording-mode="release">Release</button>
+                    <button type="button" data-recording-mode="side">Side</button>
+                    <button type="button" data-recording-mode="track">Track</button>
+                </div>
+                <select id="discogsSides" hidden aria-label="Discogs release sides"></select>
+                <select id="discogsTracks" hidden aria-label="Discogs release tracks"></select>
+                <p id="discogsStatus" class="filename-template-preview" role="status" aria-live="polite"></p>
+                <p id="discogsPlan" class="filename-template-preview" hidden></p>
+            </section>
             <details class="recording-metadata">
                 <summary>Recording metadata</summary>
                 <div class="recording-metadata__fields">
-                    <input id="metadataTitle" type="text" placeholder="Title">
-                    <input id="metadataArtist" type="text" placeholder="Artist">
-                    <input id="metadataAlbum" type="text" placeholder="Album">
-                    <input id="metadataYear" type="text" inputmode="numeric" maxlength="4" placeholder="Year">
+                    <input id="metadataTitle" type="text" placeholder="Track title" aria-label="Track title">
+                    <input id="metadataTrackArtist" type="text" placeholder="Track artist" aria-label="Track artist">
+                    <input id="metadataArtist" type="text" placeholder="Release artist" aria-label="Release artist">
+                    <input id="metadataReleaseTitle" type="text" placeholder="Release title" aria-label="Release title">
+                    <input id="metadataReleaseType" type="text" placeholder="Release type (album, EP, single)" aria-label="Release type">
+                    <input id="metadataCatalogNumber" type="text" placeholder="Catalogue number" aria-label="Catalogue number">
+                    <input id="metadataReleaseYear" type="text" inputmode="numeric" maxlength="4" placeholder="Release year" aria-label="Release year">
+                    <input id="metadataDiscNumber" type="text" inputmode="numeric" placeholder="Disc number" aria-label="Disc number">
+                    <input id="metadataTrackPosition" type="text" placeholder="Track position" aria-label="Track position">
+                    <input id="metadataAlbum" type="text" placeholder="Legacy album field" aria-label="Album">
+                    <input id="metadataYear" type="text" inputmode="numeric" maxlength="4" placeholder="Legacy year field" aria-label="Year">
+                    <input id="metadataDiscogsReleaseId" type="text" inputmode="numeric" placeholder="Discogs release ID" aria-label="Discogs release ID">
+                    <input id="metadataDiscogsTrackId" type="text" placeholder="Discogs track ID" aria-label="Discogs track ID">
+                    <input id="metadataDiscogsSide" type="text" placeholder="Discogs side" aria-label="Discogs side">
                 </div>
             </details>
-            <p id="recordingSetupSummary" class="settings-summary">Loading recording setup…</p>
+            <div class="recording-settings-summary" aria-label="Recording settings">
+                <div class="recording-settings-row">
+                    <span id="summaryDevice" class="recording-settings-value" title="Capture device">Loading…</span>
+                    <span id="summaryInput" class="recording-settings-value" title="Input source">—</span>
+                </div>
+                <div class="recording-settings-row recording-settings-row--format">
+                    <span id="summaryRate" class="recording-settings-value" title="Sample rate">—</span>
+                    <span id="summaryDepth" class="recording-settings-value" title="Bit depth">—</span>
+                    <span id="summaryFormat" class="recording-settings-value" title="File format">—</span>
+                </div>
+            </div>
         </div>
     </div>
     </section>
@@ -606,6 +720,7 @@
                 <option value="aiff" selected>AIFF (PCM, metadata-ready)</option>
                 <option value="wav">WAV (PCM)</option>
                 <option value="flac">FLAC (lossless compressed)</option>
+                <option value="mp3">MP3 (320 kbps)</option>
             </select>
         </div>
     </div>
@@ -620,6 +735,26 @@
                 <option value="dark">Dark</option>
             </select>
         </div>
+    </div>
+    <div class="section settings-group">
+        <h2>Filename templates</h2>
+        <div class="settings-grid">
+            <label for="filenameTemplateRelease">Release recording</label>
+            <input id="filenameTemplateRelease" type="text"
+                   value="[{artist} - ]{release_title}[ ({catalog_number}, {release_year})]">
+
+            <label for="filenameTemplateSide">Side recording</label>
+            <input id="filenameTemplateSide" type="text"
+                   value="[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]/{release_title} - Side {discogs_side}">
+
+            <label for="filenameTemplateTrack">Track recording</label>
+            <input id="filenameTemplateTrack" type="text"
+                   value="[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]/[{disc_number}-]{track_position}. [{track_artist} - ]{title}">
+        </div>
+        <p class="settings-summary">
+            Defaults preserve the current names. Changes apply to the matching Release, Side,
+            or Track preset in the Recording view.
+        </p>
     </div>
     </section>
 
@@ -664,6 +799,15 @@
         </div>
         <p id="libraryStatus" class="library-status" role="status" aria-live="polite">Loading recordings…</p>
         <ul id="recordingList" class="recording-list" aria-live="polite"></ul>
+        <div id="libraryPlayerTransport" class="library-player-transport" hidden>
+            <span id="libraryPlayerTitle" class="library-player-title"></span>
+            <div class="library-player-controls">
+                <button id="libraryPlayPause" type="button" disabled>Play</button>
+                <span id="libraryPlayerTime" class="library-player-time">00:00 / 00:00</span>
+                <input id="librarySeek" type="range" min="0" max="0" step="0.01"
+                       value="0" disabled aria-label="Seek within recording">
+            </div>
+        </div>
     </section>
     </main>
     
@@ -672,7 +816,7 @@
 <nav class="app-nav app-nav--mobile" aria-label="Primary navigation">
     <button class="nav-item is-active" type="button" data-view-target="dashboard" aria-current="page">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
-        <span>Home</span>
+        <span>Recording</span>
     </button>
     <button class="nav-item" type="button" data-view-target="monitor">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14v-2a8 8 0 0 1 16 0v2M4 14v4a2 2 0 0 0 2 2h2v-8H6a2 2 0 0 0-2 2m16 0v4a2 2 0 0 1-2 2h-2v-8h2a2 2 0 0 1 2 2"/></svg>
@@ -698,6 +842,24 @@ let sinkMonitorOn = false;
 let pcmPlayer = null; // Web Audio lossless PCM (Safari/iOS cannot play live WAV)
 let recordingActive = false;
 let recordingActionPending = false;
+let recordingStartedAt = null;
+let recordingElapsedTimer = null;
+let filenameEdited = false;
+let generatedFilename = "";
+let faviconRotationTimer = null;
+let favicon = document.getElementById("appFavicon");
+let discogsRelease = null;
+let discogsRecordingTracks = [];
+let discogsRecordingSide = "";
+const discogsReleaseRequests = new Map();
+const idleFaviconHref = favicon?.href;
+const filenameTemplateDefaults = {
+    release: "[{artist} - ]{release_title}[ ({catalog_number}, {release_year})]",
+    release_side: "[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]/{release_title} - Side {discogs_side}",
+    release_track: "[{artist} - ][{release_title}][ ({catalog_number}, {release_year})]/[{disc_number}-]{track_position}. [{track_artist} - ]{title}",
+};
+let discogsRecordingMode = null;
+const discogsReferenceStorageKey = "discogsReleaseReference";
 window.isMonitorActive = () => Boolean(currentStreamUrl);
 
 function flash(msg, kind) {
@@ -1121,6 +1283,62 @@ function renderRecordingControl(recording, pending = false) {
         : (recordingActive ? "Recording — tap to stop" : "Tap to record");
     status.innerText = recordingActive ? "Recording…" : "Idle";
     status.classList.toggle("recording", recordingActive);
+    document.querySelector(".app-brand")?.classList.toggle("is-recording", recordingActive);
+    updateRecordingFavicon(recordingActive);
+    if (!recordingActive) setRecordingTimer(null);
+}
+
+function updateRecordingFavicon(recording) {
+    if (!favicon) return;
+    if (faviconRotationTimer) {
+        clearInterval(faviconRotationTimer);
+        faviconRotationTimer = null;
+    }
+    if (!recording || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        setFaviconHref(idleFaviconHref);
+        return;
+    }
+    const render = () => {
+        const angle = ((Date.now() % 2400) / 2400) * 360;
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><clipPath id="left"><rect x="0" y="0" width="12" height="24"/></clipPath><clipPath id="right"><rect x="12" y="0" width="12" height="24"/></clipPath></defs><g transform="rotate(${angle} 12 12)"><g clip-path="url(#left)"><circle cx="12" cy="12" r="9.125" fill="#171717" stroke="#a1a1aa" stroke-width=".75"/><circle cx="12" cy="12" r="3" fill="#f8fafc"/><circle cx="12" cy="12" r=".65" fill="#171717"/></g><g clip-path="url(#right)"><circle cx="12" cy="12" r="9.5" fill="#dc2626"/><circle cx="12" cy="12" r="3" fill="#f8fafc"/></g></g></svg>`;
+        setFaviconHref(`data:image/svg+xml,${encodeURIComponent(svg)}`);
+    };
+    render();
+    faviconRotationTimer = setInterval(render, 150);
+}
+
+function setFaviconHref(href) {
+    const replacement = favicon.cloneNode();
+    replacement.href = href;
+    favicon.replaceWith(replacement);
+    favicon = replacement;
+}
+
+function formatElapsed(seconds) {
+    seconds = Math.max(0, Math.floor(seconds));
+    const hours = String(Math.floor(seconds / 3600)).padStart(2, "0");
+    const minutes = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
+    const remaining = String(seconds % 60).padStart(2, "0");
+    return `${hours}:${minutes}:${remaining}`;
+}
+
+function setRecordingTimer(startedAt) {
+    recordingStartedAt = Number(startedAt) || null;
+    const elapsed = document.getElementById("recordingElapsed");
+    if (recordingElapsedTimer) {
+        clearInterval(recordingElapsedTimer);
+        recordingElapsedTimer = null;
+    }
+    if (!recordingActive || !recordingStartedAt) {
+        elapsed.hidden = true;
+        return;
+    }
+    const render = () => {
+        elapsed.textContent = formatElapsed(Date.now() / 1000 - recordingStartedAt);
+    };
+    elapsed.hidden = false;
+    render();
+    recordingElapsedTimer = setInterval(render, 1000);
 }
 
 function pollStatus() {
@@ -1131,6 +1349,7 @@ function pollStatus() {
         .then(data => {
             if (!recordingActionPending) {
                 renderRecordingControl(data.recording);
+                setRecordingTimer(data.recording_started_at);
             }
             if (typeof data.sink_monitor === "boolean") {
                 sinkMonitorOn = data.sink_monitor;
@@ -1216,7 +1435,26 @@ function startRecording() {
         artist: document.getElementById("metadataArtist").value.trim(),
         album: document.getElementById("metadataAlbum").value.trim(),
         year: document.getElementById("metadataYear").value.trim(),
+        release_title: document.getElementById("metadataReleaseTitle").value.trim(),
+        release_type: document.getElementById("metadataReleaseType").value.trim(),
+        catalog_number: document.getElementById("metadataCatalogNumber").value.trim(),
+        release_year: document.getElementById("metadataReleaseYear").value.trim(),
+        disc_number: document.getElementById("metadataDiscNumber").value.trim(),
+        track_position: document.getElementById("metadataTrackPosition").value.trim(),
+        track_artist: document.getElementById("metadataTrackArtist").value.trim(),
+        discogs_release_id: document.getElementById("metadataDiscogsReleaseId").value.trim(),
+        discogs_track_id: document.getElementById("metadataDiscogsTrackId").value.trim(),
+        discogs_side: document.getElementById("metadataDiscogsSide").value.trim(),
     };
+    const filenamePreset = document.getElementById("filenameTemplate").value;
+    const filenameTemplate = filenameEdited || filenamePreset === "manual"
+        ? "manual"
+        : filenamePreset === "timestamp"
+            ? "timestamp"
+            : "custom";
+    const filenameTemplateValue = filenameTemplate === "custom"
+        ? filenamePresetTemplate(filenamePreset)
+        : "";
     const wasStreaming = !!currentStreamUrl;
     recordingActionPending = true;
     renderRecordingControl(false, true);
@@ -1229,7 +1467,10 @@ function startRecording() {
             samplerate,
             bitdepth,
             format,
-            metadata
+            metadata,
+            discogs_context: discogsRecordingContext(),
+            filename_template: filenameTemplate,
+            filename_template_value: filenameTemplateValue,
         })
     })
     .then(r => r.json())
@@ -1238,6 +1479,15 @@ function startRecording() {
             flash(data.error || data.message || "Recording failed", "error");
         } else {
             recordingActive = true;
+            setRecordingTimer(data.recording_started_at);
+            const filenameInput = document.getElementById("filename");
+            filenameInput.value = data.filename;
+            if (filenameTemplate !== "manual") {
+                generatedFilename = data.filename;
+                filenameEdited = false;
+            } else {
+                filenameEdited = true;
+            }
             if (data.record_only) {
                 stopStream();
             } else if (wasStreaming) {
@@ -1368,22 +1618,539 @@ function loadCaps() {
 }
 
 function renderRecordingSetupSummary() {
-    const summary = document.getElementById("recordingSetupSummary");
-    if (!summary) return;
-
     const card = document.getElementById("cardSelect");
     const input = document.getElementById("inputSource");
     const rate = document.getElementById("samplerate").value;
     const depth = document.getElementById("bitdepth").value;
     const format = document.getElementById("fileFormat").value.toUpperCase();
-    const parts = [
-        card?.selectedOptions[0]?.textContent.trim(),
-        input?.value,
-        rate ? `${Number(rate) / 1000} kHz` : null,
-        depth ? `${depth}-bit` : null,
-        format,
-    ].filter(Boolean);
-    summary.textContent = parts.join(" · ");
+    document.getElementById("summaryDevice").textContent =
+        card?.selectedOptions[0]?.textContent.trim() || "No capture device";
+    document.getElementById("summaryInput").textContent = input?.value || "Not available";
+    document.getElementById("summaryRate").textContent =
+        rate ? `${Number(rate) / 1000} kHz` : "—";
+    document.getElementById("summaryDepth").textContent = depth ? `${depth}-bit` : "—";
+    document.getElementById("summaryFormat").textContent = format || "—";
+}
+
+function metadataForTemplatePreview() {
+    const values = {
+        title: document.getElementById("metadataTitle").value.trim(),
+        artist: document.getElementById("metadataArtist").value.trim(),
+        release_title: document.getElementById("metadataReleaseTitle").value.trim()
+            || document.getElementById("metadataAlbum").value.trim(),
+        catalog_number: document.getElementById("metadataCatalogNumber").value.trim(),
+        release_year: document.getElementById("metadataReleaseYear").value.trim()
+            || document.getElementById("metadataYear").value.trim(),
+        disc_number: document.getElementById("metadataDiscNumber").value.trim(),
+        track_position: document.getElementById("metadataTrackPosition").value.trim(),
+        track_artist: document.getElementById("metadataTrackArtist").value.trim()
+            || document.getElementById("metadataArtist").value.trim(),
+        discogs_side: document.getElementById("metadataDiscogsSide").value.trim(),
+    };
+    return values;
+}
+
+function filenamePresetTemplate(preset) {
+    const inputId = {
+        release: "filenameTemplateRelease",
+        release_side: "filenameTemplateSide",
+        release_track: "filenameTemplateTrack",
+    }[preset];
+    return inputId
+        ? document.getElementById(inputId).value.trim()
+        : "";
+}
+
+function renderFilenameModeSelect() {
+    const mode = document.getElementById("filenameMode").value;
+    document.getElementById("filenameModeSelect").value = mode;
+}
+
+function setFilenameTemplatePreset(preset) {
+    document.getElementById("filenameTemplate").value = preset;
+    const filename = document.getElementById("filename");
+    const previousGeneratedFilename = generatedFilename;
+    if (preset === "manual") {
+        filename.disabled = false;
+        filename.placeholder = "Enter a filename";
+        if (filename.value === previousGeneratedFilename) filename.value = "";
+    } else if (preset === "timestamp") {
+        filename.disabled = true;
+        filename.value = "";
+        filename.placeholder = "Generated automatically when recording starts";
+    } else {
+        filename.disabled = true;
+        filename.value = "";
+        filename.placeholder = "Generated from the selected metadata template";
+    }
+    filenameEdited = false;
+    generatedFilename = "";
+    renderFilenameTemplatePreview();
+}
+
+function setFilenameMode(mode) {
+    document.getElementById("filenameMode").value = mode;
+    if (mode === "manual") {
+        setFilenameTemplatePreset("manual");
+    } else if (mode === "timestamp") {
+        setFilenameTemplatePreset("timestamp");
+    } else {
+        const preset = {
+            release: "release",
+            side: "release_side",
+            track: "release_track",
+        }[discogsRecordingMode] || "release";
+        setFilenameTemplatePreset(preset);
+    }
+    renderFilenameModeSelect();
+}
+
+function renderFilenameTemplatePreview() {
+    const preview = document.getElementById("filenameTemplatePreview");
+    const filename = document.getElementById("filename");
+    const templateId = document.getElementById("filenameTemplate").value;
+
+    if (templateId === "manual") {
+        preview.textContent = "Spaces and Unicode punctuation are preserved; use / to create release folders.";
+        return;
+    }
+    if (templateId === "timestamp") {
+        preview.textContent = "A timestamp filename will be created when recording starts.";
+        return;
+    }
+    const template = filenamePresetTemplate(templateId);
+    if (!template) {
+        preview.textContent = "Define this template in Settings.";
+        return;
+    }
+    const values = metadataForTemplatePreview();
+    const optional = template.replace(/\[([^\[\]]*)\]/g, (_, section) => {
+        const fields = [...section.matchAll(/\{([a-z_]+)\}/g)].map(match => match[1]);
+        return fields.length && fields.every(field => values[field]) ? section : "";
+    });
+    const missing = [...optional.matchAll(/\{([a-z_]+)\}/g)]
+        .map(match => match[1])
+        .filter(field => !values[field]);
+    if (missing.length) {
+        preview.textContent = `Template needs: ${[...new Set(missing)].join(", ")}.`;
+        return;
+    }
+    const generated = optional.replace(/\{([a-z_]+)\}/g, (_, field) => values[field]);
+    const extension = document.getElementById("fileFormat").value;
+    const generatedPath = `${generated}.${extension}`;
+    preview.textContent = `Template: ${generatedPath}`;
+    if (!filenameEdited || filename.value === generatedFilename) {
+        filename.value = generatedPath;
+        generatedFilename = generatedPath;
+    }
+}
+
+function discogsStatus(message, error = false) {
+    const status = document.getElementById("discogsStatus");
+    status.textContent = message;
+    status.classList.toggle("error", error);
+}
+
+async function discogsResponse(response) {
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "Discogs request failed");
+    return payload;
+}
+
+function fetchDiscogsRelease(releaseId) {
+    if (!discogsReleaseRequests.has(releaseId)) {
+        const request = fetch(`/api/discogs/releases/${encodeURIComponent(releaseId)}`)
+            .then(discogsResponse)
+            .then(payload => payload.release);
+        discogsReleaseRequests.set(releaseId, request);
+        request.catch(() => discogsReleaseRequests.delete(releaseId));
+    }
+    return discogsReleaseRequests.get(releaseId);
+}
+
+function discogsThumbnailUrl(releaseId) {
+    return `/api/discogs/releases/${encodeURIComponent(releaseId)}/thumbnail`;
+}
+
+function applyDiscogsRelease(release) {
+    document.getElementById("metadataArtist").value = release.artist || "";
+    document.getElementById("metadataReleaseTitle").value = release.title || "";
+    document.getElementById("metadataReleaseType").value = release.release_type || "";
+    document.getElementById("metadataCatalogNumber").value = release.catalog_number || "";
+    document.getElementById("metadataReleaseYear").value = release.year || "";
+    document.getElementById("metadataDiscogsReleaseId").value = String(release.id || "");
+    document.querySelector(".recording-metadata").open = true;
+    renderDiscogsReference(release);
+    applyMetadataFilenamePreset("release");
+}
+
+function renderDiscogsReference(release) {
+    const reference = document.getElementById("discogsReference");
+    reference.innerHTML = "";
+    const image = document.createElement("img");
+    image.src = discogsThumbnailUrl(release.id);
+    image.alt = "";
+    image.addEventListener("error", () => {
+        image.replaceWith(Object.assign(document.createElement("span"), {
+            className: "discogs-reference__thumbnail",
+            textContent: "Cover",
+        }));
+    });
+    const details = document.createElement("span");
+    details.className = "discogs-reference__details";
+    const title = document.createElement("strong");
+    title.textContent = release.title;
+    const artist = document.createElement("span");
+    artist.textContent = release.artist;
+    const info = document.createElement("span");
+    info.textContent = [release.year, release.label, release.catalog_number]
+        .filter(Boolean)
+        .join(" — ");
+    details.append(title, artist, info);
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.textContent = "Clear";
+    clear.addEventListener("click", clearDiscogsReference);
+    reference.append(image, details, clear);
+    reference.hidden = false;
+}
+
+function clearDiscogsReference() {
+    discogsRelease = null;
+    discogsRecordingTracks = [];
+    discogsRecordingSide = "";
+    discogsRecordingMode = null;
+    window.localStorage.removeItem(discogsReferenceStorageKey);
+    document.getElementById("discogsReference").hidden = true;
+    document.getElementById("discogsRecordingType").hidden = true;
+    document.getElementById("discogsSides").hidden = true;
+    document.getElementById("discogsTracks").hidden = true;
+    document.getElementById("discogsPlan").hidden = true;
+    ["metadataDiscogsReleaseId", "metadataDiscogsTrackId", "metadataDiscogsSide"]
+        .forEach(id => { document.getElementById(id).value = ""; });
+    discogsStatus("Release reference cleared.");
+}
+
+function applyDiscogsTrack(release, track) {
+    document.getElementById("metadataDiscNumber").value = track.medium || "";
+    document.getElementById("metadataTrackPosition").value =
+        String(track.sequence ?? track.position);
+    document.getElementById("metadataTitle").value = track.title || "";
+    document.getElementById("metadataTrackArtist").value = track.artist || "";
+    document.getElementById("metadataDiscogsTrackId").value =
+        `${release.id}:${track.position}`;
+    document.getElementById("metadataDiscogsSide").value = track.side || "";
+    discogsRecordingMode = "track";
+    applyMetadataFilenamePreset("release_track");
+}
+
+function applyDiscogsSide(release, side, tracks) {
+    document.getElementById("metadataDiscNumber").value = "";
+    document.getElementById("metadataTrackPosition").value = "";
+    document.getElementById("metadataTitle").value = `${release.title} — Side ${side}`;
+    document.getElementById("metadataTrackArtist").value = release.artist || "";
+    document.getElementById("metadataDiscogsTrackId").value = "";
+    document.getElementById("metadataDiscogsSide").value = side;
+    discogsRecordingMode = "side";
+    applyMetadataFilenamePreset("release_side");
+    discogsStatus(`Side ${side} selected (${tracks.length} tracks).`);
+}
+
+function applyDiscogsReleaseRecording(release) {
+    document.getElementById("metadataDiscNumber").value = "";
+    document.getElementById("metadataTrackPosition").value = "";
+    document.getElementById("metadataTitle").value = release.title || "";
+    document.getElementById("metadataTrackArtist").value = release.artist || "";
+    document.getElementById("metadataDiscogsTrackId").value = "";
+    document.getElementById("metadataDiscogsSide").value = "";
+    discogsRecordingMode = "release";
+    applyMetadataFilenamePreset("release");
+}
+
+function discogsTrackLabel(track) {
+    return [track.position, track.artist && `${track.artist} —`, track.title]
+        .filter(Boolean)
+        .join(" ");
+}
+
+function selectedDiscogsTrack() {
+    const tracks = document.getElementById("discogsTracks");
+    if (!tracks.value) return null;
+    const index = Number(tracks.value);
+    return discogsRelease?.tracks[index] || null;
+}
+
+function applyMetadataFilenamePreset(preset) {
+    if (document.getElementById("filenameMode").value === "metadata") {
+        setFilenameTemplatePreset(preset);
+    }
+}
+
+function selectDiscogsSide() {
+    const sides = document.getElementById("discogsSides");
+    const tracks = document.getElementById("discogsTracks");
+    const plan = document.getElementById("discogsPlan");
+    const side = sides.value;
+    if (!discogsRelease || !side) return;
+    const sideTracks = discogsRelease.tracks.filter(track => track.side === side);
+    tracks.value = "";
+    if (sideTracks.length === 1) {
+        tracks.value = String(discogsRelease.tracks.indexOf(sideTracks[0]));
+        discogsRecordingTracks = [sideTracks[0]];
+        discogsRecordingSide = side;
+        applyDiscogsTrack(discogsRelease, sideTracks[0]);
+        plan.textContent =
+            "This side has one track, so full track metadata will be saved.";
+    } else {
+        discogsRecordingTracks = sideTracks;
+        discogsRecordingSide = side;
+        applyDiscogsSide(discogsRelease, side, sideTracks);
+        plan.textContent =
+            "Track order and Discogs timings will be saved for later non-destructive splitting.";
+    }
+    plan.hidden = false;
+}
+
+function selectDiscogsTrack() {
+    const sides = document.getElementById("discogsSides");
+    const plan = document.getElementById("discogsPlan");
+    const track = selectedDiscogsTrack();
+    if (!track) return;
+    sides.value = "";
+    discogsRecordingTracks = [track];
+    discogsRecordingSide = track.side || "";
+    applyDiscogsTrack(discogsRelease, track);
+    plan.textContent =
+        "Track metadata will be saved with this recording. No audio is split automatically.";
+    plan.hidden = false;
+}
+
+function setDiscogsRecordingMode(mode) {
+    const selector = document.getElementById("discogsRecordingType");
+    const sides = document.getElementById("discogsSides");
+    const tracks = document.getElementById("discogsTracks");
+    const plan = document.getElementById("discogsPlan");
+    if (!discogsRelease) return;
+
+    selector.querySelectorAll("[data-recording-mode]").forEach(button => {
+        const selected = button.dataset.recordingMode === mode;
+        button.classList.toggle("is-selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+    });
+    sides.hidden = mode !== "side";
+    tracks.hidden = mode !== "track";
+    if (mode === "release") {
+        discogsRecordingTracks = discogsRelease.tracks;
+        discogsRecordingSide = "";
+        applyDiscogsReleaseRecording(discogsRelease);
+        plan.textContent =
+            "The complete release track list and Discogs timings will be saved for later non-destructive splitting.";
+        plan.hidden = false;
+        return;
+    }
+
+    discogsRecordingMode = null;
+    discogsRecordingTracks = [];
+    discogsRecordingSide = "";
+    plan.hidden = true;
+}
+
+function renderDiscogsRecordingChoices(release) {
+    const selector = document.getElementById("discogsRecordingType");
+    const sides = document.getElementById("discogsSides");
+    const tracks = document.getElementById("discogsTracks");
+    const sideNames = [...new Set(release.tracks.map(track => track.side).filter(Boolean))];
+
+    sides.innerHTML = "";
+    sides.append(new Option("Choose a side to record", ""));
+    sideNames.forEach(side => {
+        const count = release.tracks.filter(track => track.side === side).length;
+        sides.append(new Option(`${side} (${count} track${count === 1 ? "" : "s"})`, side));
+    });
+    const sideButton = selector.querySelector('[data-recording-mode="side"]');
+    sideButton.disabled = sideNames.length === 0;
+
+    tracks.innerHTML = "";
+    tracks.append(new Option("Choose one track to record", ""));
+    release.tracks.forEach((track, index) => {
+        tracks.append(new Option(discogsTrackLabel(track), String(index)));
+    });
+    sides.onchange = selectDiscogsSide;
+    tracks.onchange = selectDiscogsTrack;
+    selector.hidden = false;
+    selector.querySelectorAll("[data-recording-mode]").forEach(button => {
+        button.onclick = () => setDiscogsRecordingMode(button.dataset.recordingMode);
+    });
+    setDiscogsRecordingMode("release");
+}
+
+function discogsRecordingContext() {
+    if (!discogsRelease || !discogsRecordingMode || !discogsRecordingTracks.length) return null;
+    return {
+        release_id: discogsRelease.id,
+        mode: discogsRecordingMode,
+        side: discogsRecordingSide,
+        tracks: discogsRecordingTracks.map(track => ({
+            position: track.position,
+            title: track.title,
+            artist: track.artist,
+            duration: track.duration,
+            duration_seconds: track.duration_seconds,
+            side: track.side,
+            medium: track.medium,
+        })),
+    };
+}
+
+async function loadDiscogsRelease(releaseId) {
+    const selector = document.getElementById("discogsRecordingType");
+    const sides = document.getElementById("discogsSides");
+    const tracks = document.getElementById("discogsTracks");
+    const plan = document.getElementById("discogsPlan");
+    selector.hidden = true;
+    sides.hidden = true;
+    tracks.hidden = true;
+    plan.hidden = true;
+    discogsStatus("Loading release…");
+    try {
+        const release = await fetchDiscogsRelease(releaseId);
+        discogsRelease = release;
+        discogsRecordingTracks = [];
+        discogsRecordingSide = "";
+        discogsRecordingMode = null;
+        window.localStorage.setItem(discogsReferenceStorageKey, String(release.id));
+        applyDiscogsRelease(release);
+        if (!release.tracks.length) {
+            discogsStatus("Release imported. Discogs did not provide a track list.");
+            return;
+        }
+        renderDiscogsRecordingChoices(release);
+    } catch (error) {
+        discogsStatus(error.message || "Discogs release lookup failed", true);
+    }
+}
+
+function addDiscogsThumbnail(card, thumbnail) {
+    if (!thumbnail || card.querySelector("img")) return;
+    const image = document.createElement("img");
+    image.src = thumbnail;
+    image.alt = "";
+    image.loading = "lazy";
+    image.addEventListener("error", () => {
+        image.replaceWith(Object.assign(document.createElement("span"), {
+            className: "discogs-release-card__thumbnail",
+            textContent: "Cover",
+        }));
+    });
+    const placeholder = card.querySelector(".discogs-release-card__thumbnail");
+    if (placeholder) {
+        placeholder.replaceWith(image);
+    } else {
+        card.prepend(image);
+    }
+}
+
+function renderDiscogsResults(results) {
+    const container = document.getElementById("discogsResults");
+    container.innerHTML = "";
+    results.forEach(result => {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "discogs-release-card";
+        card.setAttribute("aria-label", `Select ${result.artist} ${result.title}`.trim());
+        card.setAttribute("aria-pressed", "false");
+        card.dataset.releaseId = String(result.id);
+        const thumbnail = document.createElement("span");
+        thumbnail.className = "discogs-release-card__thumbnail";
+        thumbnail.textContent = "Cover";
+        card.append(thumbnail);
+        if (results.indexOf(result) < 5) addDiscogsThumbnail(card, discogsThumbnailUrl(result.id));
+        const details = document.createElement("span");
+        details.className = "discogs-release-card__details";
+        const title = document.createElement("strong");
+        title.textContent = result.title;
+        const artist = document.createElement("span");
+        artist.textContent = result.artist;
+        const release = document.createElement("span");
+        release.textContent = [result.year, result.country]
+            .filter(Boolean)
+            .join(" — ");
+        const media = document.createElement("span");
+        media.textContent = result.format;
+        const label = document.createElement("span");
+        label.textContent = [result.label, result.catalog_number]
+            .filter(Boolean)
+            .join(" — ");
+        details.append(title, artist, release, media, label);
+        card.append(details);
+        card.addEventListener("click", () => {
+            container.querySelectorAll(".is-selected").forEach(item => {
+                item.classList.remove("is-selected");
+                item.setAttribute("aria-pressed", "false");
+            });
+            card.classList.add("is-selected");
+            card.setAttribute("aria-pressed", "true");
+            addDiscogsThumbnail(card, discogsThumbnailUrl(result.id));
+            loadDiscogsRelease(result.id);
+        });
+        container.append(card);
+    });
+    container.hidden = false;
+}
+
+async function searchDiscogs() {
+    const query = document.getElementById("discogsQuery").value.trim();
+    const search = document.getElementById("discogsSearch");
+    const results = document.getElementById("discogsResults");
+    if (!query) {
+        discogsStatus("Enter a release, artist, or catalogue number.", true);
+        return;
+    }
+    search.disabled = true;
+    results.hidden = true;
+    discogsStatus("Searching Discogs…");
+    try {
+        const payload = await discogsResponse(
+            await fetch(`/api/discogs/search?${new URLSearchParams({ q: query })}`)
+        );
+        if (!payload.results.length) {
+            discogsStatus("No Discogs releases found.");
+            return;
+        }
+        renderDiscogsResults(payload.results);
+        discogsStatus("Select a release to prepare this recording.");
+    } catch (error) {
+        discogsStatus(error.message || "Discogs search failed", true);
+    } finally {
+        search.disabled = false;
+    }
+}
+
+async function initDiscogsImport() {
+    const container = document.getElementById("discogsImport");
+    try {
+        const payload = await discogsResponse(await fetch("/api/discogs/status"));
+        container.hidden = !payload.available;
+        if (!payload.available) return;
+        document.getElementById("discogsSearch").addEventListener("click", searchDiscogs);
+        document.getElementById("discogsQuery").addEventListener("keydown", event => {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                searchDiscogs();
+            }
+        });
+        if (!payload.configured) {
+            discogsStatus(
+                `Anonymous Discogs lookup is limited to ${payload.anonymous_limit} requests per minute.`
+            );
+        }
+        const savedReleaseId = Number(window.localStorage.getItem(discogsReferenceStorageKey));
+        if (Number.isInteger(savedReleaseId) && savedReleaseId > 0) {
+            loadDiscogsRelease(savedReleaseId);
+        }
+    } catch (error) {
+        container.hidden = true;
+    }
 }
 
 function switchQuality(quality) {
@@ -1529,11 +2296,53 @@ function startLevelsMeter() {
     };
 }
 
+function initFilenameTemplateSettings() {
+    const inputs = [
+        "filenameTemplateRelease",
+        "filenameTemplateSide",
+        "filenameTemplateTrack",
+    ];
+    inputs.forEach(id => {
+        const input = document.getElementById(id);
+        const saved = window.localStorage.getItem(id);
+        if (saved !== null) input.value = saved;
+        input.addEventListener("input", () => {
+            window.localStorage.setItem(id, input.value);
+            renderFilenameTemplatePreview();
+        });
+    });
+}
+
 window.onload = function() {
     document.getElementById("cardSelect").addEventListener("change", setCard);
     const inputSource = document.getElementById("inputSource");
     if (inputSource) inputSource.addEventListener("change", setInputSource);
-    document.getElementById("fileFormat").addEventListener("change", renderRecordingSetupSummary);
+    document.getElementById("fileFormat").addEventListener("change", () => {
+        renderRecordingSetupSummary();
+        renderFilenameTemplatePreview();
+    });
+    const filenameOptions = document.getElementById("filenameOptions");
+    document.addEventListener("pointerdown", event => {
+        if (filenameOptions.open && !filenameOptions.contains(event.target)) {
+            filenameOptions.open = false;
+        }
+    });
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && filenameOptions.open) {
+            filenameOptions.open = false;
+            filenameOptions.querySelector("summary").focus();
+        }
+    });
+    document.getElementById("filenameModeSelect").addEventListener("change", event => {
+        setFilenameMode(event.target.value);
+        filenameOptions.open = false;
+    });
+    document.getElementById("filename").addEventListener("input", () => {
+        filenameEdited = true;
+    });
+    document.querySelectorAll(".recording-metadata__fields input").forEach(input => {
+        input.addEventListener("input", renderFilenameTemplatePreview);
+    });
 
     fetch("/api/cards")
         .then(r => r.json())
@@ -1544,7 +2353,10 @@ window.onload = function() {
         });
 
     refreshInputSource();
+    initFilenameTemplateSettings();
+    setFilenameMode("manual");
     renderRecordingSetupSummary();
+    initDiscogsImport();
     pollStatus();
     setInterval(pollStatus, 1000);
     startLevelsMeter();

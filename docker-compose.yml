@@ -18,4 +18,5 @@ services:
     environment:
       - FLASK_ENV=production
       - HOST_MACHINE_NAME=${HOST_MACHINE_NAME:-}
+      - DISCOGS_TOKEN=${DISCOGS_TOKEN:-}
     privileged: false

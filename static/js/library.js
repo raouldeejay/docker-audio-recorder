@@ -3,6 +3,11 @@ const status = document.getElementById("libraryStatus");
 const breadcrumb = document.getElementById("libraryBreadcrumb");
 const refreshButton = document.getElementById("refreshLibrary");
 const player = new Audio();
+const transport = document.getElementById("libraryPlayerTransport");
+const transportTitle = document.getElementById("libraryPlayerTitle");
+const transportPlayPause = document.getElementById("libraryPlayPause");
+const transportTime = document.getElementById("libraryPlayerTime");
+const transportSeek = document.getElementById("librarySeek");
 const PLAY_ICON = ["M8 5v14l11-7z"];
 const STOP_ICON = ["M7 7h10v10H7z"];
 
@@ -12,11 +17,16 @@ let activePlayer = null;
 let activeRecordingPath = null;
 let activePlayButton = null;
 let suspendedMonitor = null;
+let seeking = false;
 
 function fileUrl(path, download = false) {
   const params = new URLSearchParams({ path });
   if (download) params.set("download", "1");
   return `/api/recordings/file?${params}`;
+}
+
+function playbackUrl(path) {
+  return `/api/recordings/playback?${new URLSearchParams({ path })}`;
 }
 
 function formatSize(size) {
@@ -131,6 +141,37 @@ function restoreMonitorIfIdle() {
   window.resumeMonitorAfterLibraryPlayback?.(monitor);
 }
 
+function formatPlaybackTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+  const minutes = Math.floor(seconds / 60);
+  const remaining = Math.floor(seconds % 60);
+  return `${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`;
+}
+
+function renderPlaybackTransport(recording = null) {
+  const hasRecording = Boolean(activeRecordingPath);
+  transport.hidden = !hasRecording;
+  transportPlayPause.disabled = !hasRecording;
+  if (!hasRecording) {
+    transportTitle.textContent = "";
+    transportTime.textContent = "00:00 / 00:00";
+    transportSeek.value = "0";
+    transportSeek.max = "0";
+    transportSeek.disabled = true;
+    return;
+  }
+
+  if (recording) {
+    transportTitle.textContent = recording.metadata?.title || recording.path.split("/").pop();
+  }
+  const duration = Number.isFinite(player.duration) ? player.duration : 0;
+  transportPlayPause.textContent = player.paused ? "Play" : "Pause";
+  transportTime.textContent = `${formatPlaybackTime(player.currentTime)} / ${formatPlaybackTime(duration)}`;
+  transportSeek.max = String(duration);
+  transportSeek.disabled = !duration;
+  if (!seeking) transportSeek.value = String(Math.min(player.currentTime, duration));
+}
+
 function setPlaybackButton(button, active) {
   if (!button) return;
   button.classList.toggle("is-playing", active);
@@ -145,6 +186,7 @@ function startPlayback() {
     suspendedMonitor = window.suspendMonitorForLibraryPlayback?.() || null;
   }
   setPlaybackButton(activePlayButton, true);
+  renderPlaybackTransport();
 }
 
 function finishPlayback() {
@@ -152,37 +194,51 @@ function finishPlayback() {
     if (!player.paused) return;
     setPlaybackButton(activePlayButton, false);
     activePlayer = null;
-    activeRecordingPath = null;
-    activePlayButton = null;
+    renderPlaybackTransport();
     restoreMonitorIfIdle();
   });
 }
 
-function stopPlayback() {
-  if (!activePlayer) return;
+function stopPlayback(clear = false) {
+  if (!activeRecordingPath) return;
   setPlaybackButton(activePlayButton, false);
   player.pause();
   player.currentTime = 0;
+  if (clear) {
+    player.removeAttribute("src");
+    player.load();
+    activePlayer = null;
+    activeRecordingPath = null;
+    activePlayButton = null;
+  }
+  renderPlaybackTransport();
 }
 
 function togglePlayback(recording, button) {
-  if (activeRecordingPath === recording.path && !player.paused) {
-    stopPlayback();
+  if (activeRecordingPath === recording.path) {
+    if (player.paused) {
+      player.play().catch(error => {
+        setStatus(error.message || "Playback failed", true);
+      });
+    } else {
+      player.pause();
+    }
     return;
   }
-  setPlaybackButton(activePlayButton, false);
+  stopPlayback(true);
   activeRecordingPath = recording.path;
   activePlayButton = button;
-  player.src = fileUrl(recording.path);
+  player.src = playbackUrl(recording.path);
+  renderPlaybackTransport(recording);
   player.play().catch(error => {
     setStatus(error.message || "Playback failed", true);
-    finishPlayback();
+    stopPlayback(true);
   });
 }
 
 async function deleteRecording(recording) {
   if (!window.confirm(`Delete "${recording.path}"? This cannot be undone.`)) return;
-  if (activeRecordingPath === recording.path) stopPlayback();
+  if (activeRecordingPath === recording.path) stopPlayback(true);
 
   const response = await fetch("/api/recordings", {
     method: "DELETE",
@@ -198,7 +254,7 @@ async function renameRecording(recording) {
   const currentName = recording.path.split("/").pop();
   const filename = window.prompt("Rename recording", currentName);
   if (filename === null) return;
-  if (activeRecordingPath === recording.path) stopPlayback();
+  if (activeRecordingPath === recording.path) stopPlayback(true);
 
   const response = await fetch("/api/recordings", {
     method: "PATCH",
@@ -210,21 +266,40 @@ async function renameRecording(recording) {
   await loadRecordings();
 }
 
+async function convertRecording(recording, format) {
+  const label = format.toUpperCase();
+  if (!window.confirm(`Convert "${recording.path}" to ${label}?`)) return;
+  setStatus(`Converting to ${label}…`);
+
+  const response = await fetch("/api/recordings/convert", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: recording.path, format }),
+  });
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || `Failed to convert to ${label}`);
+  await loadRecordings();
+  setStatus(`Converted to ${label}.`);
+}
+
 function createFolderEntry(folder) {
   const entry = document.createElement("li");
   entry.className = "explorer-entry explorer-folder";
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "explorer-open";
-  button.append(createIcon(["M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"]));
-  const name = document.createElement("span");
+  const icon = ["M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"];
+  const open = createIconButton(`Open ${folder.name}`, "explorer-play explorer-folder-open", icon, () => {
+    openFolder(folder.path);
+  });
+  const name = document.createElement("button");
+  name.type = "button";
+  name.className = "explorer-open explorer-name";
   name.textContent = folder.name;
-  button.append(name);
-  button.addEventListener("click", () => openFolder(folder.path));
+  name.addEventListener("click", () => openFolder(folder.path));
   const count = document.createElement("span");
   count.className = "explorer-count";
   count.textContent = `${folder.count} item${folder.count === 1 ? "" : "s"}`;
-  entry.append(button, count);
+  const spacer = document.createElement("span");
+  spacer.setAttribute("aria-hidden", "true");
+  entry.append(open, name, count, spacer);
   return entry;
 }
 
@@ -257,6 +332,25 @@ function createFileMenu(recording) {
       setStatus(error.message || "Failed to rename recording", true);
     }
   });
+  const sourceFormat = recording.path.split(".").pop().toLowerCase();
+  const conversionActions = [];
+  ["flac", "mp3"].forEach(format => {
+    if (format === sourceFormat) return;
+    const convert = document.createElement("button");
+    convert.type = "button";
+    convert.append(
+      createIcon(["M12 3v12m0 0 4-4m-4 4-4-4", "M5 19h14"]),
+      document.createTextNode(`Convert to ${format.toUpperCase()}`),
+    );
+    convert.addEventListener("click", async () => {
+      try {
+        await convertRecording(recording, format);
+      } catch (error) {
+        setStatus(error.message || `Failed to convert to ${format.toUpperCase()}`, true);
+      }
+    });
+    conversionActions.push(convert);
+  });
   const remove = document.createElement("button");
   remove.type = "button";
   remove.className = "explorer-delete";
@@ -271,7 +365,7 @@ function createFileMenu(recording) {
       setStatus(error.message || "Failed to delete recording", true);
     }
   });
-  actions.append(download, rename, remove);
+  actions.append(download, rename, ...conversionActions, remove);
   menu.append(summary, actions);
   return menu;
 }
@@ -282,6 +376,11 @@ function createFileEntry(recording) {
   const play = createIconButton("Play recording", "explorer-play", PLAY_ICON, () => {
     togglePlayback(recording, play);
   });
+  if (recording.size_bytes <= 54) {
+    play.disabled = true;
+    play.setAttribute("aria-label", "Recording contains no audio data");
+    play.title = "Recording contains no audio data";
+  }
   if (activeRecordingPath === recording.path && !player.paused) {
     setPlaybackButton(play, true);
     activePlayButton = play;
@@ -335,7 +434,38 @@ export function initLibrary() {
   player.preload = "metadata";
   player.addEventListener("play", startPlayback);
   player.addEventListener("pause", finishPlayback);
+  player.addEventListener("loadedmetadata", () => renderPlaybackTransport());
+  player.addEventListener("durationchange", () => renderPlaybackTransport());
+  player.addEventListener("timeupdate", () => renderPlaybackTransport());
+  player.addEventListener("ended", () => {
+    player.currentTime = 0;
+    renderPlaybackTransport();
+  });
+  player.addEventListener("error", () => {
+    if (activeRecordingPath) setStatus("Playback failed", true);
+    stopPlayback(true);
+  });
+  transportPlayPause.addEventListener("click", () => {
+    if (!activeRecordingPath) return;
+    if (player.paused) {
+      player.play().catch(error => setStatus(error.message || "Playback failed", true));
+    } else {
+      player.pause();
+    }
+  });
+  transportSeek.addEventListener("input", () => {
+    seeking = true;
+    const position = Number(transportSeek.value);
+    const duration = Number.isFinite(player.duration) ? player.duration : 0;
+    transportTime.textContent = `${formatPlaybackTime(position)} / ${formatPlaybackTime(duration)}`;
+  });
+  transportSeek.addEventListener("change", () => {
+    player.currentTime = Number(transportSeek.value);
+    seeking = false;
+    renderPlaybackTransport();
+  });
   refreshButton.addEventListener("click", loadRecordings);
   window.reloadLibrary = loadRecordings;
+  renderPlaybackTransport();
   loadRecordings();
 }

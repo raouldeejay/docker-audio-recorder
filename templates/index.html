@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=waveform-transport-2"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -604,6 +604,8 @@
             <span id="recordActionLabel" class="record-action-label">Tap to record</span>
             <span id="recordingElapsed" class="recording-elapsed" hidden>00:00:00</span>
         </div>
+        <canvas id="recordingWaveform" class="recording-waveform" hidden
+                aria-label="Progressive recording waveform"></canvas>
         <div class="recording-setup">
             <input id="filenameTemplate" type="hidden" value="manual">
             <input id="filenameMode" type="hidden" value="manual">
@@ -782,6 +784,7 @@
             <span class="stream-indicator" id="streamIndicator"></span>
             <span id="streamStatusText">Stream: Idle</span>
         </div>
+        <canvas id="liveWaveform" class="live-waveform" aria-label="Live input waveform"></canvas>
 
         <div class="stream-controls" style="margin-top: 1rem;">
             <button id="sinkMonitorBtn" type="button" onclick="toggleSinkMonitor()">
@@ -801,6 +804,8 @@
         <ul id="recordingList" class="recording-list" aria-live="polite"></ul>
         <div id="libraryPlayerTransport" class="library-player-transport" hidden>
             <span id="libraryPlayerTitle" class="library-player-title"></span>
+            <canvas id="libraryWaveform" class="library-waveform"
+                    aria-label="Recording waveform"></canvas>
             <div class="library-player-controls">
                 <button id="libraryPlayPause" type="button" disabled>Play</button>
                 <span id="libraryPlayerTime" class="library-player-time">00:00 / 00:00</span>
@@ -1285,7 +1290,18 @@ function renderRecordingControl(recording, pending = false) {
     status.classList.toggle("recording", recordingActive);
     document.querySelector(".app-brand")?.classList.toggle("is-recording", recordingActive);
     updateRecordingFavicon(recordingActive);
+    renderRecordingWaveform(recordingActive);
     if (!recordingActive) setRecordingTimer(null);
+}
+
+function renderRecordingWaveform(recording) {
+    const canvas = document.getElementById("recordingWaveform");
+    canvas.hidden = !recording;
+    if (!recording || !window.drawWaveform) return;
+    fetch("/api/waveform/live", { cache: "no-store" })
+        .then(response => response.ok ? response.json() : null)
+        .then(waveform => waveform && window.drawWaveform(canvas, waveform))
+        .catch(() => {});
 }
 
 function updateRecordingFavicon(recording) {

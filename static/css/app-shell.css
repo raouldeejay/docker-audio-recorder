@@ -329,6 +329,29 @@
   font-size: 0.8rem;
 }
 
+.live-waveform,
+.recording-waveform,
+.library-waveform {
+  display: block;
+  width: 100%;
+  height: 5rem;
+  margin-top: 0.75rem;
+  color: var(--sl-color-neutral-300);
+  background: var(--sl-color-neutral-50);
+  border: 1px solid var(--sl-color-neutral-200);
+  border-radius: var(--sl-border-radius-small);
+}
+
+.library-waveform {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.recording-waveform {
+  height: 4rem;
+  margin: 0.5rem 0;
+}
+
 .library-player-transport {
   position: sticky;
   z-index: 1;

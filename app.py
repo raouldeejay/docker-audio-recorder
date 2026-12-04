@@ -41,6 +41,7 @@ from audio_recorder.hardware import (
     read_capture_hwcaps,
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
+from audio_recorder.waveform import PeakAccumulator
 
 app = Flask(__name__)
 
@@ -225,6 +226,9 @@ sink_monitor_stop = threading.Event()
 
 # Low-rate peak meter for UI VU (updated on the router; served via SSE).
 levels_lock = threading.Lock()
+waveform_lock = threading.Lock()
+live_waveform = None
+recording_waveform = None
 levels_state = {
     "peak_l": 0.0,
     "peak_r": 0.0,
@@ -559,6 +563,12 @@ def _audio_router_loop():
             except Exception as e:
                 _log(f"Recorder queue error: {e}")
 
+        with waveform_lock:
+            if live_waveform is not None:
+                live_waveform.add(chunk)
+            if recording_waveform is not None:
+                recording_waveform.add(chunk)
+
         # Monitor work is best-effort: nothing here may ever stop the router (and
         # with it the recorder feed).
         try:
@@ -845,6 +855,10 @@ def _active_recording_path():
 
 def _recording_metadata_path(recording):
     return recording.with_name(f"{recording.name}.json")
+
+
+def _waveform_cache_path(recording):
+    return recording.with_name(f"{recording.name}.waveform.json")
 
 
 def _normalize_recording_metadata(metadata):
@@ -1217,7 +1231,7 @@ def _stop_capture_process_only():
 def start_recording(filename, file_format="aiff"):
     """Start PCM file recording from shared arecord (WAV or AIFF)."""
     global wav_recorder, samplerate, channels, is_recording, bitdepth, recording_started_at
-    global record_write_queue, record_writer_thread, record_writer_stop
+    global record_write_queue, record_writer_thread, record_writer_stop, recording_waveform
 
     file_format = _normalize_file_format(file_format)
 
@@ -1256,6 +1270,8 @@ def start_recording(filename, file_format="aiff"):
         daemon=True,
     )
     record_writer_thread.start()
+    with waveform_lock:
+        recording_waveform = PeakAccumulator(samplerate, bitdepth, channels)
 
     is_recording = True
     recording_started_at = time.time()
@@ -1349,7 +1365,7 @@ def _start_direct_arecord_wav(filename):
 def stop_recording():
     """Stop WAV recording. RECORD_ONLY_MODE: SIGINT arecord so it finalizes the WAV."""
     global wav_recorder, is_recording, recording_started_at
-    global record_write_queue, record_writer_thread, record_writer_stop
+    global record_write_queue, record_writer_thread, record_writer_stop, recording_waveform
 
     if RECORD_ONLY_MODE:
         return _stop_direct_arecord_wav()
@@ -1382,6 +1398,15 @@ def stop_recording():
     try:
         nbytes = rec.close()
         _log(f"Recording saved ({nbytes} bytes PCM) → {rec.path}")
+        with waveform_lock:
+            waveform = recording_waveform
+            recording_waveform = None
+            if waveform is not None:
+                waveform.finish()
+                _waveform_cache_path(Path(rec.path)).write_text(
+                    json.dumps(waveform.payload(), separators=(",", ":")),
+                    encoding="utf-8",
+                )
     except Exception as e:
         _log(f"Error finalizing recording: {e}")
         return {"status": "error", "message": f"Error saving recording: {e}"}
@@ -1456,7 +1481,7 @@ def init_continuous_audio_engine(_samplerate=48000, _bitdepth=16):
 
 
 def _init_engine_unlocked(_samplerate=48000, _bitdepth=16):
-    global arecord_process, card, device, samplerate, bitdepth, channels, hwcaps
+    global arecord_process, card, device, samplerate, bitdepth, channels, hwcaps, live_waveform
     global audio_router_thread, audio_reader_thread, arecord_stderr_thread
 
     if card is None or device is None:
@@ -1478,6 +1503,10 @@ def _init_engine_unlocked(_samplerate=48000, _bitdepth=16):
             _log(f"Error stopping previous arecord: {e}")
 
     _flush_monitor_queues()
+    with waveform_lock:
+        live_waveform = PeakAccumulator(
+            _samplerate, _bitdepth, _active_channel_count(), max_points=6000
+        )
 
     samplerate = _samplerate
     bitdepth = _bitdepth
@@ -2043,6 +2072,7 @@ def api_delete_recording():
         _remove_browser_playback_cache(recording)
         recording.unlink()
         _recording_metadata_path(recording).unlink(missing_ok=True)
+        _waveform_cache_path(recording).unlink(missing_ok=True)
     except OSError as e:
         _log(f"Failed to delete recording {recording}: {e}")
         return jsonify({"error": "Failed to delete recording"}), 500
@@ -2074,6 +2104,9 @@ def api_rename_recording():
         source_metadata = _recording_metadata_path(recording)
         if source_metadata.exists():
             source_metadata.rename(_recording_metadata_path(target))
+        source_waveform = _waveform_cache_path(recording)
+        if source_waveform.exists():
+            source_waveform.rename(_waveform_cache_path(target))
     except OSError as e:
         _log(f"Failed to rename recording {recording}: {e}")
         return jsonify({"error": "Failed to rename recording"}), 500
@@ -2081,6 +2114,29 @@ def api_rename_recording():
     relative_path = target.relative_to(_recordings_root_path()).as_posix()
     _log(f"Recording renamed → {relative_path}")
     return jsonify({"status": "ok", "path": relative_path})
+
+
+@app.route("/api/waveform/live")
+def api_live_waveform():
+    with waveform_lock:
+        payload = live_waveform.payload() if live_waveform is not None else None
+    return jsonify(payload or {"version": 1, "points": [], "channels": 0})
+
+
+@app.route("/api/recordings/waveform")
+def api_recording_waveform():
+    try:
+        recording = _recording_library_path(request.args.get("path"))
+        cache = _waveform_cache_path(recording)
+        if not cache.is_file() or cache.is_symlink():
+            raise FileNotFoundError("Waveform not available")
+        return Response(cache.read_text(encoding="utf-8"), mimetype="application/json")
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except OSError:
+        return jsonify({"error": "Failed to read waveform"}), 500
 
 
 @app.route("/api/start", methods=["POST"])

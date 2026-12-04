@@ -1,3 +1,5 @@
+import { drawWaveform } from "./waveform.js?v=waveform-transport-2";
+
 const list = document.getElementById("recordingList");
 const status = document.getElementById("libraryStatus");
 const breadcrumb = document.getElementById("libraryBreadcrumb");
@@ -8,6 +10,7 @@ const transportTitle = document.getElementById("libraryPlayerTitle");
 const transportPlayPause = document.getElementById("libraryPlayPause");
 const transportTime = document.getElementById("libraryPlayerTime");
 const transportSeek = document.getElementById("librarySeek");
+const transportWaveform = document.getElementById("libraryWaveform");
 const PLAY_ICON = ["M8 5v14l11-7z"];
 const STOP_ICON = ["M7 7h10v10H7z"];
 
@@ -18,6 +21,7 @@ let activeRecordingPath = null;
 let activePlayButton = null;
 let suspendedMonitor = null;
 let seeking = false;
+let activeWaveform = null;
 
 function fileUrl(path, download = false) {
   const params = new URLSearchParams({ path });
@@ -158,6 +162,7 @@ function renderPlaybackTransport(recording = null) {
     transportSeek.value = "0";
     transportSeek.max = "0";
     transportSeek.disabled = true;
+    transportWaveform.hidden = true;
     return;
   }
 
@@ -170,6 +175,31 @@ function renderPlaybackTransport(recording = null) {
   transportSeek.max = String(duration);
   transportSeek.disabled = !duration;
   if (!seeking) transportSeek.value = String(Math.min(player.currentTime, duration));
+  renderTransportWaveform();
+}
+
+function renderTransportWaveform() {
+  if (!activeWaveform) return;
+  const duration = Number.isFinite(player.duration) ? player.duration : 0;
+  drawWaveform(
+    transportWaveform,
+    activeWaveform,
+    duration > 0 ? player.currentTime / duration : 0,
+  );
+}
+
+function loadTransportWaveform(path) {
+  activeWaveform = null;
+  transportWaveform.hidden = false;
+  fetch(`/api/recordings/waveform?${new URLSearchParams({ path })}`)
+    .then(response => response.ok ? response.json() : null)
+    .then(data => {
+      if (data && activeRecordingPath === path) {
+        activeWaveform = data;
+        renderTransportWaveform();
+      }
+    })
+    .catch(() => { transportWaveform.hidden = true; });
 }
 
 function setPlaybackButton(button, active) {
@@ -210,6 +240,7 @@ function stopPlayback(clear = false) {
     activePlayer = null;
     activeRecordingPath = null;
     activePlayButton = null;
+    activeWaveform = null;
   }
   renderPlaybackTransport();
 }
@@ -230,6 +261,7 @@ function togglePlayback(recording, button) {
   activePlayButton = button;
   player.src = playbackUrl(recording.path);
   renderPlaybackTransport(recording);
+  loadTransportWaveform(recording.path);
   player.play().catch(error => {
     setStatus(error.message || "Playback failed", true);
     stopPlayback(true);
@@ -387,7 +419,9 @@ function createFileEntry(recording) {
   }
   const name = document.createElement("span");
   name.className = "explorer-name";
-  name.textContent = recording.metadata?.title || recording.path.split("/").pop();
+  const filename = recording.path.split("/").pop();
+  const title = recording.metadata?.title;
+  name.textContent = title && title !== filename ? `${title} — ${filename}` : filename;
   name.title = recording.path;
   const size = document.createElement("span");
   size.className = "explorer-size";
@@ -462,6 +496,14 @@ export function initLibrary() {
   transportSeek.addEventListener("change", () => {
     player.currentTime = Number(transportSeek.value);
     seeking = false;
+    renderPlaybackTransport();
+  });
+  transportWaveform.addEventListener("click", event => {
+    const duration = Number.isFinite(player.duration) ? player.duration : 0;
+    if (!activeRecordingPath || !activeWaveform || !duration) return;
+    const bounds = transportWaveform.getBoundingClientRect();
+    const position = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+    player.currentTime = position * duration;
     renderPlaybackTransport();
   });
   refreshButton.addEventListener("click", loadRecordings);

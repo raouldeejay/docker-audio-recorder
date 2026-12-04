@@ -183,11 +183,14 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Basic metadata support (title, artist, album, year)
 - [x] FLAC recording (lossless compressed)
 - [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
+- [ ] Waveform display of the live input and finished recordings
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [ ] Click and pop identification, with markers placed at detected clicks
 - [ ] Marker export for Audacity (label track) and Ableton Live (locators / warp markers)
-- [ ] Waveform display of the live input and finished recordings
-- [ ] Suggested auto-splitting into tracks based on Discogs release info (track durations), with manual adjustment before splitting
+- [ ] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
+- [ ] Waveform-assisted manual split-point selection for completed recordings
+- [ ] Suggested track splits from Discogs track durations, with manual adjustment before splitting
+- [ ] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface

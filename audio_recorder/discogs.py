@@ -103,6 +103,10 @@ class DiscogsClient:
         side_match = re.fullmatch(r"([A-Za-z]+)(\d+)", position.strip())
         if side_match:
             return side_match.group(1).upper(), "", int(side_match.group(2))
+        # A side holding a single track is usually listed as just "A" (or "AA").
+        single_track_side = re.fullmatch(r"([A-Za-z])\1?", position.strip())
+        if single_track_side:
+            return single_track_side.group(0).upper(), "", None
         disc_match = re.fullmatch(r"(\d+)-(\d+)", position.strip())
         if disc_match:
             return "", disc_match.group(1), int(disc_match.group(2))

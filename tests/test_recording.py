@@ -237,6 +237,20 @@ class DiscogsClientTests(unittest.TestCase):
             },
         )
 
+    def test_track_position_detects_sides(self):
+        for position, expected in {
+            "A1": ("A", "", 1),
+            "A": ("A", "", None),
+            "b": ("B", "", None),
+            "AA": ("AA", "", None),
+            "2-03": ("", "2", 3),
+            "3": ("", "", None),
+            "Video": ("", "", None),
+            "": ("", "", None),
+        }.items():
+            with self.subTest(position=position):
+                self.assertEqual(DiscogsClient._track_position(position), expected)
+
     def test_anonymous_client_omits_authorization_header(self):
         with patch(
             "audio_recorder.discogs.urlopen",

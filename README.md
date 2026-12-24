@@ -78,7 +78,7 @@ track list and durations in its sidecar. A one-track side automatically uses
 full track metadata; **Record one track** does the same for any selected
 track. These sidecars are a reversible plan for a future lossless split or
 timing adjustment—the current recorder never splits or re-encodes capture
-audio. Sides are detected only from lettered positions such as `A1` and `B2`;
+audio. Sides are detected only from lettered positions such as `A1`, `B2`, or a bare `A`;
 numeric positions such as `2-03` are retained as multi-disc metadata.
 
 AIFF and WAV are written as PCM directly from the shared capture router. FLAC

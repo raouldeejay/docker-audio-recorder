@@ -367,6 +367,21 @@ class PcmRecorderTests(unittest.TestCase):
             self.assertEqual(target.read_bytes()[:4], b"RIFF")
             self.assertEqual(target.read_bytes()[44:], b"\x34\x12")
 
+    def test_converts_multi_chunk_aiff_without_misaligning_samples(self):
+        for depth in (16, 24, 32):
+            with self.subTest(depth=depth), tempfile.TemporaryDirectory() as directory:
+                frame = bytes(range(1, 2 * (depth // 8) + 1))
+                pcm = frame * (3 * 1024 * 1024 // len(frame))
+                source = Path(directory) / "track.aiff"
+                target = Path(directory) / "track.wav"
+                recorder = AiffRecorder(str(source), 48000, 2, depth)
+                recorder.write(pcm)
+                recorder.close()
+
+                convert_aiff_to_wav(source, target)
+
+                self.assertTrue(target.read_bytes()[44:] == pcm, "PCM was altered")
+
     def test_flac_recorder_encodes_capture_pcm(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "recording.flac")

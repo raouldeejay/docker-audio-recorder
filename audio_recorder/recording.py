@@ -311,7 +311,9 @@ def convert_aiff_to_wav(source_path, target_path):
             target.write(wav_header(rate, channels, depth, data_bytes=sound_data_bytes))
             source.seek(sound_data_offset)
             remaining = sound_data_bytes
-            chunk_size = 1024 * 1024
+            # Byte-swapping works on whole samples; 1 MiB would split 24-bit ones.
+            frame_bytes = channels * width
+            chunk_size = max(1, 1024 * 1024 // frame_bytes) * frame_bytes
             while remaining:
                 chunk = source.read(min(chunk_size, remaining))
                 if not chunk:

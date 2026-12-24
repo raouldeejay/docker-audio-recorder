@@ -8,6 +8,7 @@ const summary = document.getElementById("markerSummary");
 const canvas = document.getElementById("markerWaveform");
 const list = document.getElementById("markerList");
 const addButton = document.getElementById("markerAdd");
+const suggestButton = document.getElementById("markerSuggest");
 const zoomIn = document.getElementById("markerZoomIn");
 const zoomOut = document.getElementById("markerZoomOut");
 const zoomLabel = document.getElementById("markerZoomLabel");
@@ -18,9 +19,11 @@ const importFile = document.getElementById("markerImportFile");
 let player = null;
 let onChange = () => {};
 let onError = () => {};
+let onInfo = () => {};
 let activePath = null;
 let loaded = false;
 let markers = [];
+let tracks = []; // Discogs track names with start offsets, null when unknown
 let selected = null;
 let dragging = null;
 let zoom = 1;
@@ -113,6 +116,7 @@ function renderList() {
   summary.textContent = `Markers (${markers.length})`;
   addButton.disabled = !loaded;
   importButton.disabled = !loaded;
+  suggestButton.hidden = tracks.filter(track => track.offset !== null).length < 2;
   exportLink.hidden = !markers.length;
   list.replaceChildren(...markers.map(marker => {
     const row = document.createElement("li");
@@ -219,6 +223,7 @@ export function openMarkers(path) {
       if (!response.ok) throw new Error(payload.error || "Failed to load markers");
       if (activePath !== path) return;
       markers = payload.markers;
+      tracks = payload.tracks;
       loaded = true;
       renderList();
       renderMarkers();
@@ -233,6 +238,7 @@ export function closeMarkers() {
   activePath = null;
   loaded = false;
   markers = [];
+  tracks = [];
   selected = null;
   dragging = null;
   viewStart = 0;
@@ -240,6 +246,28 @@ export function closeMarkers() {
   detailKey = "";
   panel.hidden = true;
   renderList();
+}
+
+/** Lay the Discogs track lengths out from the first marker, or from the beginning. */
+function suggestMarkers() {
+  if (!loaded || !duration()) return;
+  if (markers.length > 1
+      && !window.confirm("Replace the current markers? The first one keeps its position.")) return;
+  const origin = markers.length ? markers[0].start : 0;
+  const hadOrigin = markers.length > 0;
+  markers = tracks
+    .filter(track => track.offset !== null && origin + track.offset < duration())
+    .map(track => ({
+      start: origin + track.offset,
+      end: origin + track.offset,
+      label: track.label,
+    }));
+  selected = null;
+  changed();
+  const placed = `Placed ${markers.length} of ${tracks.length} tracks.`;
+  onInfo(hadOrigin
+    ? `${placed} Check each marker by ear.`
+    : `${placed} Drag the first marker to where the music starts, then suggest again.`);
 }
 
 function changeZoom(step) {
@@ -292,7 +320,7 @@ function initDragging() {
 }
 
 export function initMarkers(options) {
-  ({ player, onChange, onError } = options);
+  ({ player, onChange, onError, onInfo } = options);
   panel.addEventListener("toggle", renderMarkers);
   window.addEventListener("resize", renderMarkers);
   addButton.addEventListener("click", () => {
@@ -301,6 +329,7 @@ export function initMarkers(options) {
     markers.push(selected);
     changed();
   });
+  suggestButton.addEventListener("click", suggestMarkers);
   zoomIn.addEventListener("click", () => changeZoom(1));
   zoomOut.addEventListener("click", () => changeZoom(-1));
   importButton.addEventListener("click", () => importFile.click());

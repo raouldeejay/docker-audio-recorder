@@ -62,6 +62,20 @@ def format_labels(markers):
     )
 
 
+def track_offsets(tracks):
+    """Return where each track starts, relative to the first, from its listed lengths.
+
+    The offset is None once an earlier track has no known length.
+    """
+    offsets = []
+    position = 0
+    for track in tracks:
+        offsets.append({"label": track.get("title", ""), "offset": position})
+        length = track.get("duration_seconds")
+        position = position + length if position is not None and length else None
+    return offsets
+
+
 def _seconds(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("Marker times must be numbers")

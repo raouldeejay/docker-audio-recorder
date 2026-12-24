@@ -41,7 +41,7 @@ from audio_recorder.hardware import (
     read_capture_hwcaps,
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
-from audio_recorder.markers import format_labels, normalize_markers, parse_labels
+from audio_recorder.markers import format_labels, normalize_markers, parse_labels, track_offsets
 from audio_recorder.waveform import PeakAccumulator, decode_peaks, downsample_points
 
 app = Flask(__name__)
@@ -2230,7 +2230,11 @@ def api_recording_waveform_detail():
 def api_recording_markers():
     try:
         recording = _recording_library_path(request.args.get("path"))
-        return jsonify({"markers": _read_recording_markers(recording)})
+        discogs = _read_recording_metadata(recording).get("discogs", {})
+        return jsonify({
+            "markers": _read_recording_markers(recording),
+            "tracks": track_offsets(discogs.get("tracks", [])),
+        })
     except FileNotFoundError as e:
         return jsonify({"error": str(e)}), 404
     except ValueError as e:

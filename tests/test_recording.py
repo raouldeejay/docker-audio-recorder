@@ -27,7 +27,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
-from audio_recorder.markers import format_labels, normalize_markers, parse_labels
+from audio_recorder.markers import format_labels, normalize_markers, parse_labels, track_offsets
 from audio_recorder.waveform import PeakAccumulator, downsample_points
 
 
@@ -504,6 +504,19 @@ class MarkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Line 2"):
             parse_labels("1\t1\tok\n1 2 spaces\n")
 
+    def test_track_offsets_stop_after_an_unknown_length(self):
+        tracks = [
+            {"title": "One", "duration_seconds": 240},
+            {"title": "Two", "duration_seconds": 185},
+            {"title": "Three", "duration_seconds": None},
+            {"title": "Four", "duration_seconds": 60},
+        ]
+
+        self.assertEqual(
+            [track["offset"] for track in track_offsets(tracks)], [0, 240, 425, None]
+        )
+        self.assertEqual(track_offsets([]), [])
+
     def test_labels_cannot_break_the_line_format(self):
         markers = normalize_markers([{"start": 1, "label": "a\tb\nc"}])
 
@@ -898,6 +911,26 @@ class RecordingLibraryApiTests(unittest.TestCase):
 
         self.client.delete("/api/recordings", json={"path": "new.wav"})
         self.assertEqual(list(Path(self.root.name).iterdir()), [])
+
+    def test_markers_include_discogs_track_offsets(self):
+        recording = self._write_wav("side.wav")
+        url = "/api/recordings/markers?path=side.wav"
+        self.assertEqual(self.client.get(url).get_json(), {"markers": [], "tracks": []})
+
+        Path(f"{recording}.json").write_text(json.dumps({"discogs": {
+            "release_id": 5,
+            "mode": "side",
+            "side": "A",
+            "tracks": [
+                {"title": "One", "duration": "0:02", "duration_seconds": 2},
+                {"title": "Two", "duration": "", "duration_seconds": None},
+            ],
+        }}), encoding="utf-8")
+
+        self.assertEqual(
+            self.client.get(url).get_json()["tracks"],
+            [{"label": "One", "offset": 0}, {"label": "Two", "offset": 2}],
+        )
 
     def test_imports_labels_and_clears_markers(self):
         recording = self._write_wav("side.wav")

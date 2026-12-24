@@ -92,6 +92,12 @@ Open **Markers** under the Library player to add split points at the playhead,
 name them, and drag them on a zoomed waveform. Editing markers never changes
 the audio.
 
+For a side or release recorded with a Discogs reference, **Suggest from
+Discogs** places a named marker per track from the listed track lengths. It
+counts from the first marker, so put that where the music starts. Listed
+lengths are approximate and exclude gaps, so later markers need adjusting.
+Tracks after one without a listed length are not placed.
+
 Markers are stored next to the recording as `<recording>.labels.txt`, which is
 a standard Audacity label file. **Export Audacity labels** downloads it for
 Audacity's *File > Import > Labels*, and labels edited in Audacity can be
@@ -202,7 +208,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [ ] Marker export for Ableton Live (locators / warp markers)
 - [ ] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
 - [x] Waveform-assisted manual split-point selection for completed recordings
-- [ ] Suggested track splits from Discogs track durations, with manual adjustment before splitting
+- [x] Suggested track splits from Discogs track durations, with manual adjustment before splitting
 - [ ] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3
 - [ ] Recording scheduling

@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=meters-1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=meters-3"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -511,7 +511,9 @@
         <dl class="meter-figures">
             <div><dt>Short-term</dt><dd id="meterShortTerm">−∞</dd></div>
             <div><dt>Integrated</dt><dd id="meterIntegrated">−∞</dd></div>
-            <div><dt>Range</dt><dd id="meterRange">0.0 LU</dd></div>
+            <div><dt>Loudness max</dt><dd id="meterLoudnessMax">−∞</dd></div>
+            <div><dt>Loudness range</dt><dd id="meterRange">0.0 LU</dd></div>
+            <div><dt>Peak to loudness</dt><dd id="meterPeakToLoudness">−</dd></div>
             <div><dt>Highest true peak</dt><dd id="meterTruePeak">−∞</dd></div>
             <div id="meterDbuFigure" hidden><dt>Level</dt><dd id="meterDbu">−∞</dd></div>
         </dl>
@@ -522,14 +524,31 @@
                 <label>Target (LUFS)
                     <input id="meterTarget" type="number" min="-40" max="-5" step="0.5">
                 </label>
-                <label>One radar turn
+                <label>First radar turn
                     <select id="meterTurn">
                         <option value="60">1 minute</option>
                         <option value="120">2 minutes</option>
+                        <option value="240">4 minutes</option>
                         <option value="300">5 minutes</option>
                         <option value="600">10 minutes</option>
                         <option value="1800">30 minutes</option>
+                        <option value="3600">1 hour</option>
                     </select>
+                </label>
+                <label>Radar ring distance (LU)
+                    <input id="meterResolution" type="number" min="3" max="12" step="1">
+                </label>
+                <label>Momentary range
+                    <select id="meterMomentaryRange">
+                        <option value="9">±9 LU</option>
+                        <option value="18">±18 LU</option>
+                    </select>
+                </label>
+                <label>Peak alert (dBTP)
+                    <input id="meterPeakAlert" type="number" min="-12" max="2.5" step="0.5">
+                </label>
+                <label>Loud alert (LU above target)
+                    <input id="meterLoudAlert" type="number" min="1" max="18" step="1">
                 </label>
                 <label>0 VU equals (dBFS)
                     <input id="meterVuReference" type="number" min="-30" max="0" step="1">

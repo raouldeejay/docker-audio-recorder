@@ -15,7 +15,7 @@ from audio_recorder.recording import get_audio_formats
 BLOCKS_PER_SECOND = 20
 RMS_BLOCKS = 6  # 300 ms, the integration time of a VU meter
 HISTORY_STEP = 0.5  # seconds between radar points
-HISTORY_POINTS = 7200  # one hour
+HISTORY_VALUES = 7200  # after an hour, neighbours merge so the whole session fits
 QUEUE_CHUNKS = 200  # about 5 s; after that the meters drop audio
 IDLE_SECONDS = 30  # keep measuring this long after the last page closes
 FLOOR = -120.0
@@ -34,6 +34,10 @@ def _to_db(value, factor):
 
 def _loudness(value):
     return round(value, 1) if value > SILENT else None
+
+
+def _loudest(*values):
+    return max((value for value in values if value is not None), default=None)
 
 
 class LiveMeter:
@@ -58,13 +62,13 @@ class LiveMeter:
 
     def _clear(self, session):
         self._history = []
-        self._first_point = 0
+        self._points_per_value = 1
         self._state = {
             "session": session, "points": 0, "live": False,
             "peak": [FLOOR, FLOOR], "rms": [FLOOR, FLOOR], "clipped": [False, False],
             "incomplete": False,  # some audio since the reset was not measured
             "momentary": None, "short_term": None, "integrated": None,
-            "range": 0.0, "true_peak": FLOOR,
+            "range": 0.0, "loudness_max": None, "true_peak": FLOOR,
         }
 
     # -- called by the app -------------------------------------------------
@@ -93,8 +97,24 @@ class LiveMeter:
         with self._changed:
             return {
                 "session": self._state["session"], "step": HISTORY_STEP,
-                "first": self._first_point, "values": list(self._history),
+                "points": self._state["points"], "points_per_value": self._points_per_value,
+                "values": list(self._history),
             }
+
+    def _add_point(self, value):
+        """Append a radar point; static/js/meters.js keeps its copy the same way."""
+        points = self._state["points"]
+        if points % self._points_per_value:
+            self._history[-1] = _loudest(self._history[-1], value)
+        else:
+            self._history.append(value)
+        if len(self._history) > HISTORY_VALUES:
+            self._history = [
+                _loudest(*self._history[i:i + 2]) for i in range(0, len(self._history), 2)
+            ]
+            self._points_per_value *= 2
+        self._state["points"] = points + 1
+        self._state["loudness_max"] = _loudest(self._state["loudness_max"], value)
 
     def watch(self):
         """Yield a JSON snapshot for every new block, or once a second without one."""
@@ -232,11 +252,7 @@ class LiveMeter:
                         true_peak=round(_to_db(loudness["true_peak"], 20), 1),
                     )
                     if frames % round(HISTORY_STEP * 10) == 0:
-                        self._history.append(self._state["short_term"])
-                        if len(self._history) > HISTORY_POINTS:
-                            del self._history[0]
-                            self._first_point += 1
-                        self._state["points"] = self._first_point + len(self._history)
+                        self._add_point(self._state["short_term"])
 
 
 def meter_command(rate, depth, channels):

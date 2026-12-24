@@ -1,4 +1,4 @@
-import { drawWaveform } from "./waveform.js?v=meters-1";
+import { drawWaveform } from "./waveform.js?v=meters-3";
 
 const VIEW_SECONDS = 0.06;
 const LISTEN_MARGIN = 1;

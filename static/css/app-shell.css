@@ -814,8 +814,8 @@
   min-width: 0;
   max-width: 18rem;
   aspect-ratio: 1;
-  border: 1px solid var(--sl-color-neutral-300);
-  border-radius: 50%;
+  background: #000;
+  border-radius: var(--sl-border-radius-medium);
 }
 
 .meter-figures {

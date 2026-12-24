@@ -151,10 +151,20 @@ monitor:
   red outline means the input reached full scale since the last reset.
 - **VU bars**: the same 300 ms average on a VU scale. 0 VU equals a sine wave at
   -18 dBFS; change the reference under **Meter settings**.
-- **Radar**: short-term loudness (3 s), one turn per minute by default. The
-  bright circle is the target: blue is below, grey within 1 LU, and orange above.
-  The outer ring shows momentary loudness (400 ms).
-- **Figures**: short-term, integrated, loudness range, and highest true peak.
+- **Radar**, laid out like the TC Electronic Clarity M:
+  - The colours show short-term loudness (3 s) since the last reset, clockwise
+    from 12 o'clock. The bright ring is the target: orange is above it, and light
+    green, dark green, and blue are one, two, and three steps below. A step is
+    6 LU by default.
+  - The lights around it show momentary loudness (400 ms), with the target at
+    12 o'clock. They turn from blue to green at 9 o'clock and orange above target.
+  - **Peak** and **Loud** light up at the levels set under **Meter settings**.
+  - Unlike the Clarity M, the radar never overwrites itself. After the first turn
+    the circle keeps adapting to the running time, so it always shows the whole
+    session, with the newest sound at 12 o'clock. The corners show the length of
+    the first turn (then "All") and the running time.
+- **Figures**: short-term, integrated, highest short-term (loudness max), loudness
+  range, peak to loudness, and highest true peak.
 
 Set the input level by the **highest true peak**: keep it a few dB below 0 dBTP.
 The figures reset when a recording starts, and with **Reset meters**. They keep

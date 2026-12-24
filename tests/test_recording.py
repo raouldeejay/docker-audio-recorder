@@ -763,6 +763,16 @@ class LiveMeterTests(unittest.TestCase):
         state, _ = self._measure(pcm, 24, lambda s: s["rms"][0] > FLOOR and s["peak"][0] < -19)
         self.assertEqual(state["clipped"], [True, False])
 
+    def test_long_sessions_keep_their_full_history(self):
+        meter = LiveMeter(lambda: None)
+        with patch("audio_recorder.live_meter.HISTORY_VALUES", 8):
+            for value in [None, -20, -30, -10, *[-25] * 14, -5]:
+                meter._add_point(value)
+        history = meter.history()
+        self.assertEqual((history["points"], history["points_per_value"]), (19, 4))
+        self.assertEqual(history["values"], [-10, -25, -25, -25, -5])
+        self.assertEqual(meter._state["loudness_max"], -5)
+
     def test_nothing_is_kept_while_the_meter_is_idle(self):
         meter = LiveMeter(lambda: None)
         meter.push(b"\0" * 6)

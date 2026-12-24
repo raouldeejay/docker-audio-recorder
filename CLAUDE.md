@@ -54,7 +54,7 @@ arecord → _capture_reader_loop → capture_byte_queue → _audio_router_loop
 - The router realigns chunks to whole frames, which matters for packed 24-bit PCM (`S24_3LE`). Each chunk travels with the `arecord` process that captured it, because the format globals can already describe the next process.
 - A write error stops the recording and is reported as `recording_error` in `/api/status`.
 
-`LiveMeter` (`audio_recorder/live_meter.py`) runs FFmpeg at low priority on its own bounded queue, only while a page is watching or a recording runs, and restarts at the start of a recording so the figures describe that recording. `/api/levels` streams every meter value in one SSE connection; `static/js/meters.js` draws them. Keep level calculations out of the router.
+`LiveMeter` (`audio_recorder/live_meter.py`) runs FFmpeg at low priority on its own bounded queue, only while a page is watching or a recording runs, and restarts at the start of a recording so the figures describe that recording. `/api/levels` streams every meter value in one SSE connection; `static/js/meters.js` draws them. The radar history keeps the whole session by merging neighbouring points; `LiveMeter._add_point` and `addPoint` in `meters.js` must stay identical. Keep level calculations out of the router.
 
 ### Engine lifecycle
 

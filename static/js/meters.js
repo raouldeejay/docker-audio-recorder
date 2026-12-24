@@ -3,13 +3,17 @@ const LEVEL_TICKS = [0, -6, -12, -18, -30, -45, -60];
 const VU_TICKS = [3, 0, -3, -5, -10, -20];
 const HOLD_MS = 1500;
 const FALL_DB_PER_SECOND = 20;
-const RADAR_BELOW = 24; // LU shown inside the target circle
-const RADAR_ABOVE = 9;
-const RADAR_SLICES = 360;
-const HISTORY_POINTS = 7200; // one hour, like the server
-// Blue below, neutral on, and orange above the target.
-const COLORS = { below: "#3987e5", on: "#c3c2b7", above: "#d95926" };
-const DEFAULTS = { target: -18, turn: 60, vuReference: -18, dbuFullScale: null };
+const RADAR_SLICES = 720; // at most
+const HISTORY_VALUES = 7200; // like the server
+const HUB = 0.24; // radius of the black centre
+// Clarity M bands, from the centre outwards. Target is between the last two.
+const BANDS = ["#3a9fb6", "#0bb07b", "#5bf25d", "#ffb414"];
+const RED = "#ff3b30";
+const GRID = "#6d90a8";
+const DEFAULTS = {
+  target: -18, turn: 240, resolution: 6, momentaryRange: 18, peakAlert: -1, loudAlert: 6,
+  vuReference: -18, dbuFullScale: null,
+};
 
 const $ = id => document.getElementById(id);
 const settings = { ...DEFAULTS };
@@ -19,7 +23,7 @@ let radar = null;
 let bars = [];
 let events = null;
 let session = null;
-let history = { step: 0.5, first: 0, values: [] };
+let history = { step: 0.5, points: 0, points_per_value: 1, values: [] };
 let loading = false;
 let latest = null;
 
@@ -112,6 +116,9 @@ function setText(id, text) {
 function renderFigures(data) {
   setText("meterShortTerm", `${signed(data.short_term)} LUFS`);
   setText("meterIntegrated", `${signed(data.integrated)} LUFS`);
+  setText("meterLoudnessMax", `${signed(data.loudness_max)} LUFS`);
+  setText("meterPeakToLoudness", data.integrated === null || data.true_peak <= FLOOR
+    ? "−" : `${(data.true_peak - data.integrated).toFixed(1)} dB`);
   setText("meterRange", `${data.range.toFixed(1)} LU`);
   setText("meterTruePeak", `${signed(data.true_peak)} dBTP`);
   setText("meterStatus", describe(data));
@@ -122,34 +129,147 @@ function renderFigures(data) {
   }
 }
 
-function color(lufs) {
-  if (lufs < settings.target - 1) return COLORS.below;
-  return lufs <= settings.target + 1 ? COLORS.on : COLORS.above;
+function loudest(a, b) {
+  if (a === null || b === undefined) return b ?? a;
+  return b === null ? a : Math.max(a, b);
 }
 
-function radarPosition(lufs) {
-  return Math.min(1, Math.max(0, (lufs - settings.target + RADAR_BELOW) / (RADAR_BELOW + RADAR_ABOVE)));
-}
-
-// Loudest value in each slice of the last turn, with the slice's fixed place on the circle.
-export function radarSlices(values, first, perTurn, slices) {
-  const perSlice = perTurn / slices;
-  const end = first + values.length;
-  const newest = Math.floor((end - 1) / perSlice);
-  const result = [];
-  for (let slice = Math.max(0, newest - slices + 1); slice <= newest; slice++) {
-    let loudest = null;
-    const from = Math.max(first, Math.ceil(slice * perSlice));
-    for (let point = from; point < Math.min(end, (slice + 1) * perSlice); point++) {
-      const value = values[point - first];
-      if (value !== null && (loudest === null || value > loudest)) loudest = value;
-    }
-    result.push({ place: slice % slices, age: newest - slice, value: loudest });
+// Same steps as LiveMeter._add_point, so a page never has to reload the history.
+export function addPoint(kept, value) {
+  if (kept.points % kept.points_per_value) {
+    kept.values.push(loudest(kept.values.pop(), value));
+  } else {
+    kept.values.push(value);
   }
-  return result;
+  if (kept.values.length > HISTORY_VALUES) {
+    kept.values = kept.values.flatMap((first, index) =>
+      index % 2 ? [] : [loudest(first, kept.values[index + 1])]);
+    kept.points_per_value *= 2;
+  }
+  kept.points += 1;
 }
 
-function drawRadar(momentary) {
+// Loudest value per slice, and each slice's share of the circle. Slices always hold
+// the same values, so they only slide while the circle adapts and never flicker.
+export function radarSlices(values, perCircle) {
+  let perSlice = 1;
+  while (perCircle / perSlice > RADAR_SLICES) perSlice *= 2;
+  const slices = [];
+  values.forEach((value, index) => {
+    const slice = Math.floor(index / perSlice);
+    slices[slice] = slice < slices.length ? loudest(slices[slice], value) : value;
+  });
+  return { slices, share: perSlice / perCircle };
+}
+
+// Hub to edge: three steps below target, then one above. The second ring is the target.
+function radarPosition(lufs) {
+  const steps = (lufs - settings.target) / settings.resolution + 3;
+  return HUB + (1 - HUB) * Math.min(1, Math.max(0, steps / 4));
+}
+
+// Six o'clock, over the target at twelve, to three o'clock.
+function momentaryAngle(lufs) {
+  return Math.PI / 2 * ((lufs - settings.target) / settings.momentaryRange - 1);
+}
+
+function momentaryColor(lufs) {
+  if (lufs < settings.target - settings.momentaryRange) return BANDS[0];
+  return lufs <= settings.target ? BANDS[2] : BANDS[3];
+}
+
+function formatElapsed(seconds) {
+  const part = value => String(Math.floor(value)).padStart(2, "0");
+  return `${part(seconds / 3600)}:${part(seconds / 60 % 60)}:${part(seconds % 60)}`;
+}
+
+function drawHistory(context, center, radius) {
+  // After the first turn, one circle is always the whole session.
+  const perCircle = Math.max(settings.turn / history.step, history.points);
+  const { slices, share } = radarSlices(history.values, perCircle / history.points_per_value);
+  const filled = history.points / perCircle;
+  const direction = part => 2 * Math.PI * Math.min(part, filled) - Math.PI / 2;
+  const circle = r => {
+    context.beginPath();
+    context.arc(center, center, r, 0, 2 * Math.PI);
+  };
+
+  // The outline of the history cuts one set of coloured discs.
+  context.save();
+  context.beginPath();
+  context.moveTo(center, center);
+  slices.forEach((value, index) => {
+    const r = value === null ? 0 : radius * radarPosition(value);
+    context.arc(center, center, r, direction(index * share), direction((index + 1) * share));
+  });
+  context.closePath();
+  context.clip();
+  for (let band = BANDS.length - 1; band >= 0; band--) {
+    context.fillStyle = BANDS[band];
+    circle(radius * (HUB + (1 - HUB) * (band + 1) / 4));
+    context.fill();
+  }
+  context.restore();
+  context.fillStyle = "#000";
+  circle(radius * HUB);
+  context.fill();
+
+  context.strokeStyle = GRID;
+  context.globalAlpha = 0.6;
+  context.lineWidth = 1;
+  for (let spoke = 0; spoke < 12; spoke++) {
+    const angle = spoke * Math.PI / 6;
+    context.beginPath();
+    context.moveTo(center + radius * HUB * Math.cos(angle), center + radius * HUB * Math.sin(angle));
+    context.lineTo(center + radius * Math.cos(angle), center + radius * Math.sin(angle));
+    context.stroke();
+  }
+  for (let ring = 0; ring <= 4; ring++) {
+    context.globalAlpha = ring === 3 ? 1 : 0.6;
+    context.strokeStyle = ring === 3 ? "#d5e6f0" : GRID;
+    circle(radius * (HUB + (1 - HUB) * ring / 4));
+    context.stroke();
+  }
+  context.globalAlpha = 1;
+  if (slices.length) {
+    const head = direction(filled);
+    context.strokeStyle = "#fff";
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(center + radius * HUB * Math.cos(head), center + radius * HUB * Math.sin(head));
+    context.lineTo(center + radius * Math.cos(head), center + radius * Math.sin(head));
+    context.stroke();
+  }
+}
+
+function drawMomentary(context, center, inner, outer, font, momentary) {
+  const { target, momentaryRange: range } = settings;
+  const ticks = 81;
+  context.lineWidth = Math.max(1, center / 80);
+  for (let index = 0; index <= ticks; index++) {
+    const lufs = target - 2 * range + index / ticks * 3 * range;
+    const direction = momentaryAngle(lufs);
+    context.strokeStyle = momentary !== null && momentary >= lufs ? momentaryColor(lufs) : "#4a4a4a";
+    context.beginPath();
+    context.moveTo(center + inner * Math.cos(direction), center + inner * Math.sin(direction));
+    context.lineTo(center + outer * Math.cos(direction), center + outer * Math.sin(direction));
+    context.stroke();
+  }
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  for (let index = 0; index <= 9; index++) {
+    const lufs = target + (index - 6) * range / 3;
+    const direction = momentaryAngle(lufs);
+    const distance = outer + font * (0.95 + 0.4 * Math.abs(Math.cos(direction)));
+    context.fillStyle = lufs >= target + settings.loudAlert ? RED : "#e8e8e8";
+    context.fillText(
+      signed(lufs).replace(".0", ""),
+      center + distance * Math.cos(direction), center + distance * Math.sin(direction)
+    );
+  }
+}
+
+function drawRadar(data) {
   const size = radar.clientWidth;
   if (!size) return;
   const ratio = window.devicePixelRatio || 1;
@@ -157,73 +277,36 @@ function drawRadar(momentary) {
   if (radar.width !== pixels) radar.width = radar.height = pixels;
   const context = radar.getContext("2d");
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
-  context.clearRect(0, 0, size, size);
+  context.fillStyle = "#000";
+  context.fillRect(0, 0, size, size);
+
+  const font = Math.max(9, size / 26);
+  context.font = `${font}px sans-serif`;
   const center = size / 2;
-  const radius = center * 0.84;
-  const top = -Math.PI / 2;
-  const circle = r => {
-    context.beginPath();
-    context.arc(center, center, r, 0, 2 * Math.PI);
-  };
+  const outer = center - font * 2.4;
+  const inner = outer * 0.93;
+  drawHistory(context, center, inner * 0.96);
+  drawMomentary(context, center, inner, outer, font, data?.momentary ?? null);
 
-  context.fillStyle = "#1a1a1a";
-  circle(center);
-  context.fill();
-
-  const perTurn = settings.turn / history.step;
-  const count = Math.min(RADAR_SLICES, perTurn);
-  const angle = 2 * Math.PI / count;
-  const slices = radarSlices(history.values, history.first, perTurn, count);
-  slices.forEach(({ place, age, value }) => {
-    if (value === null) return;
-    context.globalAlpha = 1 - 0.75 * age / count;
-    context.fillStyle = color(value);
-    context.beginPath();
-    context.moveTo(center, center);
-    context.arc(center, center, radius * radarPosition(value), top + place * angle, top + (place + 1) * angle);
-    context.fill();
+  // Corners: alerts at the top, as on the Clarity M; first turn and running time below.
+  const peak = data && data.true_peak >= settings.peakAlert;
+  const loud = data && data.short_term !== null && data.short_term >= settings.target + settings.loudAlert;
+  const pad = 3;
+  const lamp = font * 0.7;
+  context.textBaseline = "top";
+  [["left", "Peak", peak], ["right", "Loud", loud]].forEach(([side, name, lit]) => {
+    context.textAlign = side;
+    context.fillStyle = lit ? RED : "#4a1512";
+    context.fillRect(side === "left" ? pad : size - pad - lamp, pad + 1, lamp, lamp);
+    context.fillStyle = "#e8e8e8";
+    context.fillText(name, side === "left" ? pad + lamp + 3 : size - pad - lamp - 3, pad);
   });
-  context.globalAlpha = 1;
-
-  context.lineWidth = 1;
-  context.strokeStyle = "rgba(255, 255, 255, 0.18)";
-  [-18, -12, -6, RADAR_ABOVE].forEach(offset => {
-    circle(radius * radarPosition(settings.target + offset));
-    context.stroke();
-  });
-  context.strokeStyle = "rgba(255, 255, 255, 0.75)";
-  circle(radius * radarPosition(settings.target));
-  context.stroke();
-  if (slices.length) {
-    const head = top + (slices[slices.length - 1].place + 1) * angle;
-    context.beginPath();
-    context.moveTo(center, center);
-    context.lineTo(center + radius * Math.cos(head), center + radius * Math.sin(head));
-    context.stroke();
-  }
-
-  // Momentary loudness: 270 degrees of ticks, open at the bottom.
-  const ticks = 54;
-  context.lineWidth = Math.max(2, size / 110);
-  for (let index = 0; index <= ticks; index++) {
-    const lufs = settings.target - RADAR_BELOW + index / ticks * (RADAR_BELOW + RADAR_ABOVE);
-    const direction = Math.PI * (0.75 + 1.5 * index / ticks);
-    context.strokeStyle = momentary !== null && momentary >= lufs ? color(lufs) : "rgba(255, 255, 255, 0.15)";
-    context.beginPath();
-    context.moveTo(center + center * 0.89 * Math.cos(direction), center + center * 0.89 * Math.sin(direction));
-    context.lineTo(center + center * 0.97 * Math.cos(direction), center + center * 0.97 * Math.sin(direction));
-    context.stroke();
-  }
-
-  const label = signed(settings.target).replace(".0", "");
-  const labelY = center + radius * radarPosition(settings.target);
-  context.font = "11px sans-serif";
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  context.fillStyle = "#1a1a1a";
-  context.fillRect(center - 13, labelY - 7, 26, 14);
-  context.fillStyle = "#fff";
-  context.fillText(label, center, labelY);
+  context.textBaseline = "bottom";
+  const elapsed = history.points * history.step;
+  context.textAlign = "left";
+  context.fillText(elapsed > settings.turn ? "All" : `${settings.turn / 60} min`, pad, size - pad);
+  context.textAlign = "right";
+  context.fillText(formatElapsed(elapsed), size - pad, size - pad);
 }
 
 async function loadHistory() {
@@ -240,15 +323,11 @@ async function loadHistory() {
 }
 
 function updateHistory(data) {
-  const known = history.first + history.values.length;
-  if (history.session !== data.session || data.points > known + 1 || data.points < known) {
+  const missing = data.points - history.points;
+  if (history.session !== data.session || missing > 1 || missing < 0) {
     loadHistory();
-  } else if (data.points === known + 1) {
-    history.values.push(data.short_term);
-    if (history.values.length > HISTORY_POINTS) {
-      history.values.shift();
-      history.first += 1;
-    }
+  } else if (missing === 1) {
+    addPoint(history, data.short_term);
   }
 }
 
@@ -263,7 +342,7 @@ function render(data) {
   updateHistory(data);
   renderBars(data);
   renderFigures(data);
-  if (redraw) drawRadar(data.momentary);
+  if (redraw) drawRadar(data);
 }
 
 // A hidden page stops watching, so the server can stop measuring.
@@ -282,6 +361,10 @@ function initSettings() {
   const inputs = {
     target: $("meterTarget"),
     turn: $("meterTurn"),
+    resolution: $("meterResolution"),
+    momentaryRange: $("meterMomentaryRange"),
+    peakAlert: $("meterPeakAlert"),
+    loudAlert: $("meterLoudAlert"),
     vuReference: $("meterVuReference"),
     dbuFullScale: $("meterDbuFullScale"),
   };
@@ -295,7 +378,7 @@ function initSettings() {
         localStorage.setItem("meterSettings", JSON.stringify(settings));
       } catch (_) {}
       if (latest) renderFigures(latest);
-      drawRadar(latest?.momentary ?? null);
+      drawRadar(latest);
     });
   });
 }
@@ -308,7 +391,7 @@ export function initMeters() {
   ];
   initSettings();
   $("meterReset").addEventListener("click", () => fetch("/api/levels/reset", { method: "POST" }));
-  window.addEventListener("resize", () => drawRadar(latest?.momentary ?? null));
+  window.addEventListener("resize", () => drawRadar(latest));
   document.addEventListener("visibilitychange", connect);
   drawRadar(null);
   connect();

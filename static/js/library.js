@@ -486,6 +486,7 @@ export function initLibrary() {
     onChange: renderTransportWaveform,
     onError: message => setStatus(message, true),
     onInfo: message => setStatus(message),
+    onExported: loadRecordings,
   });
   player.addEventListener("play", startPlayback);
   player.addEventListener("pause", finishPlayback);

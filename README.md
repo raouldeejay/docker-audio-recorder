@@ -104,6 +104,17 @@ Audacity's *File > Import > Labels*, and labels edited in Audacity can be
 imported back. No marker file format is shared with Ableton Live, so
 Live has no marker import yet.
 
+### Track export
+
+**Export tracks** writes one file per marker to a new folder named after the
+recording. Each track runs to the next marker (or to the end of an imported
+region label), and audio before the first marker is left out. The recording
+itself is never changed, and exporting again creates a new folder.
+
+AIFF, WAV, and FLAC tracks are cut on the exact sample without quality loss.
+MP3 tracks are re-encoded at 320 kbps. Names, tags, and metadata sidecars come
+from the marker labels and the saved Discogs track list.
+
 ### Playback policy
 
 Only one Library recording can play at a time. Its player includes play/pause,
@@ -203,6 +214,8 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
 - [x] Waveform display of the live input and finished recordings
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
+- [x] Export tracks from markers, keeping the original recording
+- [ ] Click removal into a separate copy, never in place (FFmpeg `adeclick`; needs tuning on real vinyl so it leaves percussion alone)
 - [ ] Click and pop identification, with markers placed at detected clicks
 - [x] Library markers with Audacity label import and export
 - [ ] Marker export for Ableton Live (locators / warp markers)

@@ -3,6 +3,8 @@ import unittest
 import json
 import io
 import os
+import random
+import subprocess
 from unittest.mock import MagicMock, patch
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from audio_recorder.recording import (
 )
 from audio_recorder.discogs import DiscogsClient
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels, track_offsets
+from audio_recorder.splitting import plan_sections, plan_tracks
 from audio_recorder.waveform import PeakAccumulator, downsample_points
 
 
@@ -523,6 +526,57 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(format_labels(markers), "1.000000\t1.000000\ta b c\n")
 
 
+class TrackPlanTests(unittest.TestCase):
+    @staticmethod
+    def _marker(start, label="", end=None):
+        return {"start": start, "end": start if end is None else end, "label": label}
+
+    def test_sections_run_to_the_next_marker_or_region_end(self):
+        marker = self._marker
+        self.assertEqual(
+            plan_sections([marker(1, "a"), marker(5, "b", 7), marker(9), marker(99)], 20),
+            [(1, 5, "a"), (5, 7, "b"), (9, None, "")],
+        )
+        with self.assertRaisesRegex(ValueError, "at least one marker"):
+            plan_sections([], 20)
+        with self.assertRaisesRegex(ValueError, "same position"):
+            plan_sections([marker(1), marker(1)], 20)
+
+    def test_tracks_match_discogs_by_order_or_title(self):
+        def listed(position, title, artist="Band"):
+            return {"position": position, "title": title, "artist": artist, "side": position[0]}
+
+        metadata = {
+            "title": "LP - Side A",
+            "artist": "Band",
+            "release_title": "LP",
+            "discogs": {
+                "release_id": 5, "mode": "side", "side": "A",
+                "tracks": [listed("A1", "One"), listed("A2", "Two", "Guest")],
+            },
+        }
+        tracks = plan_tracks([(0, 5, "One (edit)"), (5, None, "")], metadata)
+        self.assertEqual([track["stem"] for track in tracks], ["A1. One (edit)", "A2. Guest - Two"])
+        self.assertEqual(tracks[1]["metadata"]["track_position"], "2")
+        self.assertEqual(tracks[1]["metadata"]["discogs_track_id"], "5:A2")
+        self.assertEqual(tracks[1]["metadata"]["discogs"]["mode"], "track")
+
+        tracks = plan_tracks([(0, None, "two")], metadata)
+        self.assertEqual(tracks[0]["stem"], "A2. Guest - two")
+
+    def test_filenames_are_safe_and_unique(self):
+        tracks = plan_tracks([(0, 1, "../a\\b"), (1, 2, ""), (2, None, "é" * 200)], {})
+        self.assertEqual(tracks[0]["stem"], "01. ..-a-b")
+        self.assertEqual(tracks[1]["stem"], "02. Track 02")
+        self.assertLessEqual(len(tracks[2]["stem"].encode()), 190)
+        duplicate = {"position": "A", "title": "Same", "artist": "", "side": "A"}
+        tracks = plan_tracks(
+            [(0, 1, ""), (1, None, "")],
+            {"discogs": {"release_id": 1, "tracks": [duplicate, duplicate]}},
+        )
+        self.assertEqual([t["stem"] for t in tracks], ["01 - A. Same", "02 - A. Same"])
+
+
 class HardwareParsingTests(unittest.TestCase):
     def test_parses_capture_cards_and_input_selector(self):
         cards = parse_capture_cards(
@@ -961,6 +1015,79 @@ class RecordingLibraryApiTests(unittest.TestCase):
             "/api/recordings/markers", json={"path": "side.wav", "markers": []}
         )
         self.assertEqual(active.status_code, 409)
+
+    def test_exported_tracks_are_sample_exact(self):
+        rate = 96000
+        frames = rate * 2
+        for extension, recorder_class in (
+            ("wav", WavRecorder), ("aiff", AiffRecorder), ("flac", FlacRecorder)
+        ):
+            with self.subTest(extension=extension):
+                pcm = bytes(random.Random(1).randbytes(frames * 6))
+                path = Path(self.root.name, f"side.{extension}")
+                before = set(Path(self.root.name).iterdir()) | {path}
+                recorder = recorder_class(str(path), rate, 2, 24)
+                recorder.write(pcm)
+                recorder.close()
+                original = path.read_bytes()
+                cut = 70_001
+                Path(f"{path}.labels.txt").write_text(
+                    f"{100 / rate:.6f}\t{100 / rate:.6f}\tOne\n{cut / rate:.6f}\t{cut / rate:.6f}\tTwo\n"
+                )
+
+                response = self.client.post("/api/recordings/tracks", json={"path": path.name})
+
+                self.assertEqual(response.status_code, 200, response.get_json())
+                self.assertEqual(response.get_json()["tracks"], 2)
+                folder = Path(self.root.name, response.get_json()["folder"])
+                decoded = [
+                    subprocess.run(
+                        ["ffmpeg", "-v", "error", "-i", str(folder / f"{name}.{extension}"),
+                         "-f", "s24le", "-c:a", "pcm_s24le", "-"],
+                        capture_output=True, check=True,
+                    ).stdout
+                    for name in ("01. One", "02. Two")
+                ]
+                self.assertTrue(decoded[0] == pcm[100 * 6:cut * 6], "first track differs")
+                self.assertTrue(decoded[1] == pcm[cut * 6:], "second track differs")
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(
+                    set(Path(self.root.name).iterdir()) - before,
+                    {folder, Path(f"{path}.labels.txt")},
+                )
+
+    def test_track_export_keeps_earlier_exports_and_playable_aiff(self):
+        path = Path(self.root.name, "side.aiff")
+        recorder = AiffRecorder(str(path), 48000, 2, 24)
+        recorder.write(b"\x01\x02\x03" * 96000)
+        recorder.close()
+        Path(f"{path}.labels.txt").write_text("0\t0\tSong\n")
+        Path(f"{path}.json").write_text(json.dumps({"artist": "Band", "release_title": "LP"}))
+        folders = [
+            self.client.post("/api/recordings/tracks", json={"path": "side.aiff"}).get_json()["folder"]
+            for _ in range(2)
+        ]
+        self.assertEqual(folders, ["side", "side_1"])
+
+        with self.client.get(
+            "/api/recordings/playback", query_string={"path": "side/01. Song.aiff"}
+        ) as playback:
+            self.assertEqual(playback.data[44:], b"\x01\x02\x03" * 96000)
+        listed = {
+            item["path"]: item["metadata"]
+            for item in self.client.get("/api/recordings").get_json()["recordings"]
+        }
+        self.assertEqual(listed["side/01. Song.aiff"]["title"], "Song")
+        self.assertEqual(listed["side/01. Song.aiff"]["release_title"], "LP")
+
+    def test_track_export_refuses_without_markers_or_while_recording(self):
+        self._write_wav("side.wav")
+        request = {"path": "side.wav"}
+        self.assertEqual(self.client.post("/api/recordings/tracks", json=request).status_code, 400)
+        recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
+        recorder_app.is_recording = True
+        self.assertEqual(self.client.post("/api/recordings/tracks", json=request).status_code, 409)
+        self.assertEqual([p.name for p in Path(self.root.name).iterdir()], ["side.wav"])
 
     def test_generates_missing_waveform_but_not_while_recording(self):
         recording = self._write_wav("side.wav")

@@ -42,6 +42,12 @@ from audio_recorder.hardware import (
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels, track_offsets
+from audio_recorder.splitting import (
+    export_command,
+    plan_sections,
+    plan_tracks,
+    probe_audio,
+)
 from audio_recorder.waveform import PeakAccumulator, decode_peaks, downsample_points
 
 app = Flask(__name__)
@@ -886,6 +892,8 @@ def _recording_labels_path(recording):
     return recording.with_name(f"{recording.name}.labels.txt")
 
 
+SPLIT_TEMPORARY_PREFIX = ".split-"
+
 # Files that must follow a recording when it is renamed, converted, or deleted.
 RECORDING_SIDECARS = (_recording_metadata_path, _waveform_cache_path, _recording_labels_path)
 
@@ -1094,6 +1102,8 @@ def list_recordings():
         resolved = candidate.resolve()
         if root not in resolved.parents or resolved.suffix.lower() not in RECORDING_MEDIA_TYPES:
             continue
+        if resolved.parent.name.startswith(SPLIT_TEMPORARY_PREFIX):
+            continue  # track export still in progress
         stat = resolved.stat()
         recordings.append(
             {
@@ -1252,6 +1262,53 @@ def _convert_recording(recording, target_format):
         if source.is_file() and not source.is_symlink():
             shutil.copy2(source, sidecar_path(target))
     return target
+
+
+def _export_tracks(recording):
+    """Write one file per marker into a new folder; the recording is only read."""
+    codec, rate, duration = probe_audio(recording)
+    metadata = _read_recording_metadata(recording)
+    tracks = plan_tracks(
+        plan_sections(_read_recording_markers(recording), duration), metadata
+    )
+    if shutil.disk_usage(recording.parent).free < recording.stat().st_size * 1.1:
+        raise RuntimeError("Not enough free disk space to export tracks")
+
+    # Build in a hidden folder so a failed export never leaves partial tracks.
+    temporary = Path(tempfile.mkdtemp(prefix=SPLIT_TEMPORARY_PREFIX, dir=recording.parent))
+    try:
+        completed = subprocess.run(
+            export_command(recording, temporary, tracks, codec, rate),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3600,
+            check=False,
+        )
+        if completed.returncode:
+            raise RuntimeError(
+                f"Track export failed: {completed.stderr.strip() or completed.returncode}"
+            )
+        for track in tracks:
+            _write_recording_metadata(
+                temporary / f"{track['stem']}{recording.suffix}",
+                _normalize_recording_metadata(
+                    {k: v for k, v in track["metadata"].items() if k != "discogs"}
+                ),
+                _normalize_discogs_context(track["metadata"].get("discogs")),
+            )
+        temporary.chmod(0o755)
+        folder, suffix = recording.with_name(recording.stem), 0
+        while folder.exists():
+            suffix += 1
+            folder = recording.with_name(f"{recording.stem}_{suffix}")
+        temporary.rename(folder)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"Track export failed: {e}") from e
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+    return folder, len(tracks)
 
 
 def _stop_capture_process_only():
@@ -2271,6 +2328,30 @@ def api_save_recording_markers():
         _log(f"Failed to save markers: {e}")
         return jsonify({"error": "Failed to save markers"}), 500
     return jsonify({"markers": markers})
+
+
+@app.route("/api/recordings/tracks", methods=["POST"])
+def api_export_recording_tracks():
+    """Split a marked recording into separate track files."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        recording = _recording_library_path(payload.get("path"))
+        if _recording_active():
+            # Heavy disk and CPU work must not compete with a live capture.
+            return jsonify({"error": "Stop recording before exporting tracks"}), 409
+        with recording_conversion_lock:
+            folder, count = _export_tracks(recording)
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except (OSError, RuntimeError) as e:
+        _log(f"Failed to export tracks from {recording}: {e}")
+        return jsonify({"error": str(e)}), 500
+
+    relative_path = folder.relative_to(_recordings_root_path()).as_posix()
+    _log(f"Exported {count} tracks → {relative_path}")
+    return jsonify({"status": "ok", "folder": relative_path, "tracks": count})
 
 
 @app.route("/api/recordings/markers/export")

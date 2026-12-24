@@ -73,6 +73,8 @@ The filesystem is the only store; there is no database. Each recording can have 
 - `<recording>.waveform.json`: peaks saved when recording stops. Generated on first view for older files, but never during a recording.
 - `<recording>.labels.txt`: markers, stored directly as an Audacity label file (`audio_recorder/markers.py`). Neither Audacity nor Ableton Live is known to read markers embedded in WAV or AIFF.
 
+Track export (`audio_recorder/splitting.py`) reads the source once in a single FFmpeg run and cuts by sample number, so lossless tracks stay bit-identical. It builds in a hidden `.split-*` folder and renames it when finished.
+
 Resolve client-supplied paths to existing recordings with `_recording_library_path()`, which blocks traversal and symlinks. New names go through `clean_recording_filename()` and `resolve_recording_path()`.
 
 AIFF is converted to WAV for browser playback and kept in a size-limited cache outside the recordings directory.

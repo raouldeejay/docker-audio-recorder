@@ -13,6 +13,7 @@ const zoomIn = document.getElementById("markerZoomIn");
 const zoomOut = document.getElementById("markerZoomOut");
 const zoomLabel = document.getElementById("markerZoomLabel");
 const exportLink = document.getElementById("markerExport");
+const exportTracksButton = document.getElementById("markerExportTracks");
 const importButton = document.getElementById("markerImport");
 const importFile = document.getElementById("markerImportFile");
 
@@ -20,6 +21,8 @@ let player = null;
 let onChange = () => {};
 let onError = () => {};
 let onInfo = () => {};
+let onExported = () => {};
+let exporting = false;
 let activePath = null;
 let loaded = false;
 let markers = [];
@@ -118,6 +121,8 @@ function renderList() {
   importButton.disabled = !loaded;
   suggestButton.hidden = tracks.filter(track => track.offset !== null).length < 2;
   exportLink.hidden = !markers.length;
+  exportTracksButton.hidden = !markers.length;
+  exportTracksButton.disabled = exporting;
   list.replaceChildren(...markers.map(marker => {
     const row = document.createElement("li");
     const time = document.createElement("button");
@@ -270,6 +275,35 @@ function suggestMarkers() {
     : `${placed} Drag the first marker to where the music starts, then suggest again.`);
 }
 
+async function exportTracks() {
+  const path = activePath;
+  if (exporting || !path || !markers.length) return;
+  const count = `${markers.length} track${markers.length === 1 ? "" : "s"}`;
+  const skipped = markers[0].start > 0
+    ? ` The first ${formatTime(markers[0].start)} before the first marker is left out.` : "";
+  if (!window.confirm(`Export ${count} to a new folder?${skipped} The recording is not changed.`)) return;
+  exporting = true;
+  exportTracksButton.disabled = true;
+  onInfo(`Exporting ${count}…`);
+  try {
+    await flushMarkers();
+    const response = await fetch("/api/recordings/tracks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "Failed to export tracks");
+    await onExported();
+    onInfo(`Exported ${payload.tracks} tracks to ${payload.folder}.`);
+  } catch (error) {
+    onError(error.message || "Failed to export tracks");
+  } finally {
+    exporting = false;
+    exportTracksButton.disabled = false;
+  }
+}
+
 function changeZoom(step) {
   const anchor = selected ? selected.start : player.currentTime;
   zoom = clamp(zoom + step, 0, VIEW_SECONDS.length - 1);
@@ -320,7 +354,7 @@ function initDragging() {
 }
 
 export function initMarkers(options) {
-  ({ player, onChange, onError, onInfo } = options);
+  ({ player, onChange, onError, onInfo, onExported } = options);
   panel.addEventListener("toggle", renderMarkers);
   window.addEventListener("resize", renderMarkers);
   addButton.addEventListener("click", () => {
@@ -329,6 +363,7 @@ export function initMarkers(options) {
     markers.push(selected);
     changed();
   });
+  exportTracksButton.addEventListener("click", exportTracks);
   suggestButton.addEventListener("click", suggestMarkers);
   zoomIn.addEventListener("click", () => changeZoom(1));
   zoomOut.addEventListener("click", () => changeZoom(-1));

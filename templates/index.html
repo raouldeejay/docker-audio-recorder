@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=waveform-transport-2"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=markers-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -815,6 +815,23 @@
                 <input id="librarySeek" type="range" min="0" max="0" step="0.01"
                        value="0" disabled aria-label="Seek within recording">
             </div>
+            <details id="markerPanel" class="marker-panel" hidden>
+                <summary id="markerSummary">Markers (0)</summary>
+                <canvas id="markerWaveform" class="library-waveform marker-waveform"
+                        aria-label="Zoomed waveform. Click to seek, drag a marker to move it."></canvas>
+                <div class="marker-actions">
+                    <button id="markerAdd" type="button">Add marker</button>
+                    <button id="markerZoomOut" type="button" aria-label="Zoom out">−</button>
+                    <span id="markerZoomLabel" class="library-player-time"></span>
+                    <button id="markerZoomIn" type="button" aria-label="Zoom in">+</button>
+                </div>
+                <ul id="markerList" class="marker-list"></ul>
+                <div class="marker-actions">
+                    <button id="markerImport" type="button">Import Audacity labels</button>
+                    <a id="markerExport" hidden>Export Audacity labels</a>
+                    <input id="markerImportFile" type="file" accept=".txt,text/plain" hidden>
+                </div>
+            </details>
         </div>
     </section>
     </main>

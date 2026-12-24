@@ -67,12 +67,14 @@
 }
 
 .recording-metadata,
-.discogs-matches {
+.discogs-matches,
+.marker-panel {
   margin-top: 0.75rem;
 }
 
 .recording-metadata summary,
-.discogs-matches summary {
+.discogs-matches summary,
+.marker-panel summary {
   cursor: pointer;
   color: var(--sl-color-neutral-600);
   font-size: 0.85rem;
@@ -366,6 +368,59 @@
   background: var(--sl-color-neutral-50);
   border: 1px solid var(--sl-color-neutral-200);
   border-radius: var(--sl-border-radius-medium);
+}
+
+.marker-panel {
+  margin-top: 0;
+  max-height: 45dvh;
+  overflow-y: auto;
+}
+
+.marker-waveform {
+  margin-top: 0.4rem;
+  touch-action: pan-y;
+}
+
+.marker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.marker-actions button {
+  margin: 0;
+}
+
+.marker-actions a {
+  color: var(--sl-color-primary-700);
+}
+
+.marker-list {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.marker-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.marker-list button,
+.marker-list input {
+  min-width: 0;
+  margin: 0;
+}
+
+.marker-time {
+  font-variant-numeric: tabular-nums;
 }
 
 .library-player-title {

@@ -1,4 +1,12 @@
-import { drawWaveform } from "./waveform.js?v=waveform-transport-2";
+import {
+  closeMarkers,
+  drawMarkerLines,
+  flushMarkers,
+  initMarkers,
+  openMarkers,
+  renderMarkers,
+} from "./markers.js?v=markers-1";
+import { drawWaveform } from "./waveform.js?v=markers-1";
 
 const list = document.getElementById("recordingList");
 const status = document.getElementById("libraryStatus");
@@ -176,6 +184,7 @@ function renderPlaybackTransport(recording = null) {
   transportSeek.disabled = !duration;
   if (!seeking) transportSeek.value = String(Math.min(player.currentTime, duration));
   renderTransportWaveform();
+  renderMarkers();
 }
 
 function renderTransportWaveform() {
@@ -186,6 +195,7 @@ function renderTransportWaveform() {
     activeWaveform,
     duration > 0 ? player.currentTime / duration : 0,
   );
+  drawMarkerLines(transportWaveform, 0, duration);
 }
 
 function loadTransportWaveform(path) {
@@ -194,10 +204,10 @@ function loadTransportWaveform(path) {
   fetch(`/api/recordings/waveform?${new URLSearchParams({ path })}`)
     .then(response => response.ok ? response.json() : null)
     .then(data => {
-      if (data && activeRecordingPath === path) {
-        activeWaveform = data;
-        renderTransportWaveform();
-      }
+      if (activeRecordingPath !== path) return;
+      activeWaveform = data;
+      transportWaveform.hidden = !data;
+      renderTransportWaveform();
     })
     .catch(() => { transportWaveform.hidden = true; });
 }
@@ -241,6 +251,7 @@ function stopPlayback(clear = false) {
     activeRecordingPath = null;
     activePlayButton = null;
     activeWaveform = null;
+    closeMarkers();
   }
   renderPlaybackTransport();
 }
@@ -262,6 +273,7 @@ function togglePlayback(recording, button) {
   player.src = playbackUrl(recording.path);
   renderPlaybackTransport(recording);
   loadTransportWaveform(recording.path);
+  openMarkers(recording.path);
   player.play().catch(error => {
     setStatus(error.message || "Playback failed", true);
     stopPlayback(true);
@@ -271,6 +283,7 @@ function togglePlayback(recording, button) {
 async function deleteRecording(recording) {
   if (!window.confirm(`Delete "${recording.path}"? This cannot be undone.`)) return;
   if (activeRecordingPath === recording.path) stopPlayback(true);
+  await flushMarkers();
 
   const response = await fetch("/api/recordings", {
     method: "DELETE",
@@ -287,6 +300,7 @@ async function renameRecording(recording) {
   const filename = window.prompt("Rename recording", currentName);
   if (filename === null) return;
   if (activeRecordingPath === recording.path) stopPlayback(true);
+  await flushMarkers();
 
   const response = await fetch("/api/recordings", {
     method: "PATCH",
@@ -302,6 +316,7 @@ async function convertRecording(recording, format) {
   const label = format.toUpperCase();
   if (!window.confirm(`Convert "${recording.path}" to ${label}?`)) return;
   setStatus(`Converting to ${label}…`);
+  await flushMarkers();
 
   const response = await fetch("/api/recordings/convert", {
     method: "POST",
@@ -466,6 +481,11 @@ async function loadRecordings() {
 
 export function initLibrary() {
   player.preload = "metadata";
+  initMarkers({
+    player,
+    onChange: renderTransportWaveform,
+    onError: message => setStatus(message, true),
+  });
   player.addEventListener("play", startPlayback);
   player.addEventListener("pause", finishPlayback);
   player.addEventListener("loadedmetadata", () => renderPlaybackTransport());

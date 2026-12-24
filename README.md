@@ -86,6 +86,18 @@ AIFF and WAV are written as PCM directly from the shared capture router. FLAC
 The Library can also convert completed recordings to FLAC or MP3 while
 retaining their metadata sidecar.
 
+### Markers
+
+Open **Markers** under the Library player to add split points at the playhead,
+name them, and drag them on a zoomed waveform. Editing markers never changes
+the audio.
+
+Markers are stored next to the recording as `<recording>.labels.txt`, which is
+a standard Audacity label file. **Export Audacity labels** downloads it for
+Audacity's *File > Import > Labels*, and labels edited in Audacity can be
+imported back. No marker file format is shared with Ableton Live, so
+Live has no marker import yet.
+
 ### Playback policy
 
 Only one Library recording can play at a time. Its player includes play/pause,
@@ -183,12 +195,13 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Basic metadata support (title, artist, album, year)
 - [x] FLAC recording (lossless compressed)
 - [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
-- [ ] Waveform display of the live input and finished recordings
+- [x] Waveform display of the live input and finished recordings
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [ ] Click and pop identification, with markers placed at detected clicks
-- [ ] Marker export for Audacity (label track) and Ableton Live (locators / warp markers)
+- [x] Library markers with Audacity label import and export
+- [ ] Marker export for Ableton Live (locators / warp markers)
 - [ ] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
-- [ ] Waveform-assisted manual split-point selection for completed recordings
+- [x] Waveform-assisted manual split-point selection for completed recordings
 - [ ] Suggested track splits from Discogs track durations, with manual adjustment before splitting
 - [ ] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3

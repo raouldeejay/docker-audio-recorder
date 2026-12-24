@@ -67,10 +67,11 @@ A new format needs changes in `normalize_file_format`, `clean_recording_filename
 
 ### Library and sidecars
 
-The filesystem is the only store; there is no database. Each recording can have two sibling files, which rename and delete must handle together with it:
+The filesystem is the only store; there is no database. Each recording can have sibling files. `RECORDING_SIDECARS` in `app.py` lists them so rename, convert, and delete keep them together:
 
 - `<recording>.json`: user metadata plus optional Discogs release/side context. Written before recording starts and removed if the start fails.
-- `<recording>.waveform.json`: peaks saved when recording stops. Nothing regenerates it for older or converted files.
+- `<recording>.waveform.json`: peaks saved when recording stops. Generated on first view for older files, but never during a recording.
+- `<recording>.labels.txt`: markers, stored directly as an Audacity label file (`audio_recorder/markers.py`). Neither Audacity nor Ableton Live is known to read markers embedded in WAV or AIFF.
 
 Resolve client-supplied paths to existing recordings with `_recording_library_path()`, which blocks traversal and symlinks. New names go through `clean_recording_filename()` and `resolve_recording_path()`.
 

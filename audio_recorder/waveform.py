@@ -1,5 +1,7 @@
 """Regenerable, sample-positioned waveform peak caches."""
 
+import json
+import subprocess
 import sys
 from array import array
 
@@ -102,3 +104,39 @@ def downsample_points(points, max_points):
             (max if index % 2 else min)(column) for index, column in enumerate(columns)
         ])
     return merged, step
+
+
+def decode_peaks(path, peaks_per_second=20, start=None, duration=None):
+    """Decode a finished recording, or one section of it, into peaks."""
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=sample_rate,channels", "-of", "json", str(path),
+            ],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        stream = json.loads(probe.stdout)["streams"][0]
+        rate, channels = int(stream["sample_rate"]), int(stream["channels"])
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError) as e:
+        raise RuntimeError(f"Could not read audio: {e}") from e
+
+    section = []
+    if start is not None:
+        section += ["-ss", f"{start:.6f}"]
+    if duration is not None:
+        section += ["-t", f"{duration:.6f}"]
+    peaks = PeakAccumulator(rate, 16, channels, peaks_per_second)
+    with subprocess.Popen(
+        [
+            "ffmpeg", "-nostdin", "-v", "quiet", *section, "-i", str(path),
+            "-map", "0:a:0", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+    ) as decoder:
+        while chunk := decoder.stdout.read(65536 * channels * 2):
+            peaks.add(chunk)
+    if decoder.returncode:
+        raise RuntimeError("Could not decode audio")
+    peaks.finish()
+    return peaks

@@ -27,6 +27,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.waveform import PeakAccumulator, downsample_points
 
 
@@ -466,6 +467,49 @@ class WaveformTests(unittest.TestCase):
         self.assertEqual(points, [[-0.9, 0.2], [0.0, 0.8]])
 
 
+class MarkerTests(unittest.TestCase):
+    def test_reads_and_writes_audacity_labels(self):
+        text = (
+            "\ufeff3.400000\t6.100000\tRegion é\r\n\\\t100.0\t200.0\r\n"
+            "2.150000\t2.150000\tPoint\r\n0.5\t0.5\r\n"
+        )
+
+        markers = parse_labels(text)
+
+        self.assertEqual([marker["label"] for marker in markers], ["", "Point", "Region é"])
+        self.assertEqual(
+            format_labels(markers),
+            "0.500000\t0.500000\t\n2.150000\t2.150000\tPoint\n"
+            "3.400000\t6.100000\tRegion é\n",
+        )
+
+    def test_label_times_resolve_single_samples(self):
+        for frame in (1, 96_001, 96_000 * 3600 + 7):
+            markers = normalize_markers([{"start": frame / 96_000}])
+            restored = parse_labels(format_labels(markers))[0]["start"]
+            self.assertEqual(round(restored * 96_000), frame)
+
+    def test_rejects_invalid_markers(self):
+        for markers in (
+            None,
+            [1],
+            [{"start": -1}],
+            [{"start": float("nan")}],
+            [{"start": "1"}],
+            [{"start": 2, "end": 1}],
+            [{"start": 1, "label": "x" * 201}],
+        ):
+            with self.subTest(markers=markers), self.assertRaises(ValueError):
+                normalize_markers(markers)
+        with self.assertRaisesRegex(ValueError, "Line 2"):
+            parse_labels("1\t1\tok\n1 2 spaces\n")
+
+    def test_labels_cannot_break_the_line_format(self):
+        markers = normalize_markers([{"start": 1, "label": "a\tb\nc"}])
+
+        self.assertEqual(format_labels(markers), "1.000000\t1.000000\ta b c\n")
+
+
 class HardwareParsingTests(unittest.TestCase):
     def test_parses_capture_cards_and_input_selector(self):
         cards = parse_capture_cards(
@@ -821,6 +865,100 @@ class RecordingLibraryApiTests(unittest.TestCase):
                 "Artist - An Album (CAT 42, 2026)",
             ).is_dir()
         )
+
+    def _write_wav(self, name, seconds=3, rate=8000):
+        path = Path(self.root.name, name)
+        recorder = WavRecorder(str(path), rate, 1, 16)
+        for second in range(seconds):
+            recorder.write(((second + 1) * 8192).to_bytes(2, "little") * rate)
+        recorder.close()
+        return path
+
+    def test_markers_are_saved_and_follow_the_recording(self):
+        recording = self._write_wav("side.wav")
+        saved = self.client.put("/api/recordings/markers", json={
+            "path": "side.wav",
+            "markers": [{"start": 2, "label": "Two"}, {"start": 0.5, "label": "One"}],
+        })
+        self.assertEqual(saved.status_code, 200)
+        labels = Path(f"{recording}.labels.txt")
+        self.assertEqual(
+            labels.read_text(encoding="utf-8"),
+            "0.500000\t0.500000\tOne\n2.000000\t2.000000\tTwo\n",
+        )
+
+        with self.client.get("/api/recordings/markers/export?path=side.wav") as export:
+            self.assertEqual(export.data, labels.read_bytes())
+        self.assertEqual(len(self.client.get("/api/recordings").get_json()["recordings"]), 1)
+
+        self.client.patch("/api/recordings", json={"path": "side.wav", "filename": "new"})
+        markers = self.client.get("/api/recordings/markers?path=new.wav").get_json()["markers"]
+        self.assertEqual([marker["label"] for marker in markers], ["One", "Two"])
+        self.assertFalse(labels.exists())
+
+        self.client.delete("/api/recordings", json={"path": "new.wav"})
+        self.assertEqual(list(Path(self.root.name).iterdir()), [])
+
+    def test_imports_labels_and_clears_markers(self):
+        recording = self._write_wav("side.wav")
+        request = {"path": "side.wav", "labels": "1.5\t1.5\tImported\n"}
+        imported = self.client.put("/api/recordings/markers", json=request)
+        self.assertEqual(
+            imported.get_json()["markers"], [{"start": 1.5, "end": 1.5, "label": "Imported"}]
+        )
+
+        broken = self.client.put(
+            "/api/recordings/markers", json={"path": "side.wav", "labels": "nonsense"}
+        )
+        self.assertEqual(broken.status_code, 400)
+        self.assertTrue(Path(f"{recording}.labels.txt").exists())
+
+        self.client.put("/api/recordings/markers", json={"path": "side.wav", "markers": []})
+        self.assertFalse(Path(f"{recording}.labels.txt").exists())
+
+    def test_marker_api_rejects_unsafe_and_active_recordings(self):
+        recording = self._write_wav("side.wav")
+        for path, status in (("../side.wav", 400), ("missing.wav", 404)):
+            response = self.client.put(
+                "/api/recordings/markers", json={"path": path, "markers": []}
+            )
+            self.assertEqual(response.status_code, status)
+        recorder_app.wav_recorder = SimpleNamespace(path=str(recording))
+        active = self.client.put(
+            "/api/recordings/markers", json={"path": "side.wav", "markers": []}
+        )
+        self.assertEqual(active.status_code, 409)
+
+    def test_generates_missing_waveform_but_not_while_recording(self):
+        recording = self._write_wav("side.wav")
+        url = "/api/recordings/waveform?path=side.wav"
+        recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
+        recorder_app.is_recording = True
+        self.assertEqual(self.client.get(url).status_code, 409)
+        recorder_app.wav_recorder = None
+        recorder_app.is_recording = False
+
+        waveform = self.client.get(url).get_json()
+
+        self.assertEqual(waveform["total_frames"], 24000)
+        self.assertEqual(waveform["points"][0], [0.25, 0.25])
+        self.assertEqual(waveform["points"][-1], [0.75, 0.75])
+        self.assertTrue(Path(f"{recording}.waveform.json").exists())
+
+    def test_waveform_detail_covers_only_the_requested_section(self):
+        self._write_wav("side.wav")
+        detail = self.client.get(
+            "/api/recordings/waveform/detail?path=side.wav&start=0.9&duration=0.2"
+        ).get_json()
+
+        self.assertEqual(detail["total_frames"], 1600)
+        self.assertEqual(detail["points"][0], [0.25, 0.25])
+        self.assertEqual(detail["points"][-1], [0.5, 0.5])
+        for section in ("start=-1&duration=1", "start=0&duration=61", "start=nan&duration=1"):
+            response = self.client.get(
+                f"/api/recordings/waveform/detail?path=side.wav&{section}"
+            )
+            self.assertEqual(response.status_code, 400)
 
     def test_recording_waveform_and_timer_use_recorded_audio_only(self):
         recorder_app.wav_recorder = SimpleNamespace(path="recording.aiff")

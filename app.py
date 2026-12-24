@@ -41,7 +41,8 @@ from audio_recorder.hardware import (
     read_capture_hwcaps,
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
-from audio_recorder.waveform import PeakAccumulator, downsample_points
+from audio_recorder.markers import format_labels, normalize_markers, parse_labels
+from audio_recorder.waveform import PeakAccumulator, decode_peaks, downsample_points
 
 app = Flask(__name__)
 
@@ -57,6 +58,7 @@ record_writer_stop = threading.Event()
 engine_lock = threading.RLock()
 playback_cache_lock = threading.Lock()
 recording_conversion_lock = threading.Lock()
+waveform_generation_lock = threading.Lock()
 # Temporary A/B: record with standalone `arecord -t wav` (no monitor pipe/fan-out).
 RECORD_ONLY_MODE = False
 direct_record_process = None
@@ -243,6 +245,8 @@ levels_state = {
 }
 # Enough for the recording view at any width; keeps polling cheap on long sides.
 RECORDING_WAVEFORM_MAX_POINTS = 1200
+WAVEFORM_DETAIL_POINTS = 1200
+WAVEFORM_DETAIL_MAX_SECONDS = 60
 LEVELS_HOLD_DECAY = 0.96  # per chunk toward current peak
 LEVELS_CLIP_THRESH = 0.99
 _levels_last_ts = 0.0
@@ -878,6 +882,27 @@ def _waveform_cache_path(recording):
     return recording.with_name(f"{recording.name}.waveform.json")
 
 
+def _recording_labels_path(recording):
+    return recording.with_name(f"{recording.name}.labels.txt")
+
+
+# Files that must follow a recording when it is renamed, converted, or deleted.
+RECORDING_SIDECARS = (_recording_metadata_path, _waveform_cache_path, _recording_labels_path)
+
+
+def _write_text_atomically(path, text):
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
+def _read_recording_markers(recording):
+    labels = _recording_labels_path(recording)
+    if not labels.is_file() or labels.is_symlink():
+        return []
+    return parse_labels(labels.read_text(encoding="utf-8"))
+
+
 def _normalize_recording_metadata(metadata):
     """Validate and normalize optional user-supplied recording metadata."""
     if metadata is None:
@@ -1222,9 +1247,10 @@ def _convert_recording(recording, target_format):
             f"Conversion failed: {completed.stderr.strip() or completed.returncode}"
         )
     temporary.replace(target)
-    source_metadata = _recording_metadata_path(recording)
-    if source_metadata.is_file() and not source_metadata.is_symlink():
-        shutil.copy2(source_metadata, _recording_metadata_path(target))
+    for sidecar_path in RECORDING_SIDECARS:
+        source = sidecar_path(recording)
+        if source.is_file() and not source.is_symlink():
+            shutil.copy2(source, sidecar_path(target))
     return target
 
 
@@ -2089,8 +2115,8 @@ def api_delete_recording():
     try:
         _remove_browser_playback_cache(recording)
         recording.unlink()
-        _recording_metadata_path(recording).unlink(missing_ok=True)
-        _waveform_cache_path(recording).unlink(missing_ok=True)
+        for sidecar_path in RECORDING_SIDECARS:
+            sidecar_path(recording).unlink(missing_ok=True)
     except OSError as e:
         _log(f"Failed to delete recording {recording}: {e}")
         return jsonify({"error": "Failed to delete recording"}), 500
@@ -2119,12 +2145,9 @@ def api_rename_recording():
     try:
         _remove_browser_playback_cache(recording)
         recording.rename(target)
-        source_metadata = _recording_metadata_path(recording)
-        if source_metadata.exists():
-            source_metadata.rename(_recording_metadata_path(target))
-        source_waveform = _waveform_cache_path(recording)
-        if source_waveform.exists():
-            source_waveform.rename(_waveform_cache_path(target))
+        for sidecar_path in RECORDING_SIDECARS:
+            if sidecar_path(recording).exists():
+                sidecar_path(recording).rename(sidecar_path(target))
     except OSError as e:
         _log(f"Failed to rename recording {recording}: {e}")
         return jsonify({"error": "Failed to rename recording"}), 500
@@ -2160,15 +2183,110 @@ def api_recording_waveform():
     try:
         recording = _recording_library_path(request.args.get("path"))
         cache = _waveform_cache_path(recording)
-        if not cache.is_file() or cache.is_symlink():
+        if cache.is_symlink():
             raise FileNotFoundError("Waveform not available")
+        if not cache.is_file():
+            # Older recordings have no saved peaks. Decoding a whole side is heavy
+            # on a Pi, so never do it next to a live capture.
+            if _recording_active():
+                return jsonify({"error": "Waveform is generated after recording stops"}), 409
+            with waveform_generation_lock:
+                if not cache.is_file():
+                    payload = decode_peaks(recording).payload()
+                    _write_text_atomically(cache, json.dumps(payload, separators=(",", ":")))
         return Response(cache.read_text(encoding="utf-8"), mimetype="application/json")
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except FileNotFoundError as e:
         return jsonify({"error": str(e)}), 404
-    except OSError:
+    except (OSError, RuntimeError) as e:
+        _log(f"Failed to read waveform: {e}")
         return jsonify({"error": "Failed to read waveform"}), 500
+
+
+@app.route("/api/recordings/waveform/detail")
+def api_recording_waveform_detail():
+    """Return fine-grained peaks for a short section of a recording."""
+    try:
+        recording = _recording_library_path(request.args.get("path"))
+        start = float(request.args.get("start", 0))
+        duration = float(request.args.get("duration", WAVEFORM_DETAIL_MAX_SECONDS))
+        if not (0 <= start < math.inf and 0 < duration <= WAVEFORM_DETAIL_MAX_SECONDS):
+            raise ValueError("Invalid waveform section")
+        peaks = decode_peaks(
+            recording, max(1, int(WAVEFORM_DETAIL_POINTS / duration)), start, duration
+        )
+        return jsonify(peaks.payload())
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except RuntimeError as e:
+        _log(f"Failed to read waveform section: {e}")
+        return jsonify({"error": "Failed to read waveform"}), 500
+
+
+@app.route("/api/recordings/markers")
+def api_recording_markers():
+    try:
+        recording = _recording_library_path(request.args.get("path"))
+        return jsonify({"markers": _read_recording_markers(recording)})
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except OSError as e:
+        _log(f"Failed to read markers: {e}")
+        return jsonify({"error": "Failed to read markers"}), 500
+
+
+@app.route("/api/recordings/markers", methods=["PUT"])
+def api_save_recording_markers():
+    """Replace markers from a list, or from Audacity label text."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid request"}), 400
+    try:
+        recording = _recording_library_path(payload.get("path"))
+        if recording == _active_recording_path():
+            return jsonify({"error": "Cannot mark the active recording"}), 409
+        if "labels" in payload:
+            markers = parse_labels(payload["labels"])
+        else:
+            markers = normalize_markers(payload.get("markers"))
+        labels = _recording_labels_path(recording)
+        if markers:
+            _write_text_atomically(labels, format_labels(markers))
+        else:
+            labels.unlink(missing_ok=True)
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except OSError as e:
+        _log(f"Failed to save markers: {e}")
+        return jsonify({"error": "Failed to save markers"}), 500
+    return jsonify({"markers": markers})
+
+
+@app.route("/api/recordings/markers/export")
+def api_export_recording_markers():
+    """Download markers for Audacity's File > Import > Labels."""
+    try:
+        recording = _recording_library_path(request.args.get("path"))
+        labels = _recording_labels_path(recording)
+        if not labels.is_file() or labels.is_symlink():
+            raise FileNotFoundError("Recording has no markers")
+        return send_file(
+            labels,
+            mimetype="text/plain",
+            as_attachment=True,
+            download_name=f"{recording.stem} labels.txt",
+        )
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
 
 @app.route("/api/start", methods=["POST"])

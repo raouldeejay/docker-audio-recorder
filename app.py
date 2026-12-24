@@ -48,7 +48,7 @@ from audio_recorder.clicks import (
     find_heard_click,
     overlaps,
 )
-from audio_recorder.gaps import find_gaps, measure_levels, suggest_tracks
+from audio_recorder.gaps import confirm_start, find_gaps, measure_levels, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.repair import repair_copy, write_preview
 from audio_recorder.splitting import (
@@ -2564,6 +2564,7 @@ def api_suggest_recording_tracks():
             levels = measure_levels(recording)
         _, _, duration = probe_audio(recording)
         music_start, gaps = find_gaps(levels)
+        music_start = confirm_start(levels, tracks, music_start, gaps)
         suggested = suggest_tracks(tracks, music_start, gaps, duration, origin)
         return jsonify({"tracks": suggested, "listed": len(tracks)})
     except FileNotFoundError as e:

@@ -96,7 +96,10 @@ the audio.
 level with the music around it, so surface noise, rumble, and clicks in the gap
 do not matter. For a side or release recorded with a Discogs reference, it also
 uses the listed names and lengths: a gap near the expected time wins, and a
-listed length is used where there is no clear gap. An existing first marker
+listed length is used where there is no clear gap. The first track starts where
+sound is held for a few seconds, which skips the needle drop. If that start does
+not fit the first listed length but another one does within 2 seconds, the other
+start is used. An existing first marker
 keeps its position. Check the result by ear, since segued tracks have no gap and
 breaks within a track can look like one.
 

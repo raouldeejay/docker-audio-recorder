@@ -33,7 +33,7 @@ from audio_recorder.recording import (
 from audio_recorder.discogs import DiscogsClient
 from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
-from audio_recorder.gaps import HOP, find_gaps, suggest_tracks
+from audio_recorder.gaps import HOP, confirm_start, find_gaps, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import plan_sections, plan_tracks
 from audio_recorder.waveform import PeakAccumulator, downsample_points
@@ -677,6 +677,34 @@ class GapTests(unittest.TestCase):
         levels = self._levels((5, -80), (0.6, -25), (4, -55), (60, -20))
 
         self.assertAlmostEqual(find_gaps(levels)[0], 9.6, delta=0.3)
+
+    def test_sparse_intro_is_music_not_lead_in(self):
+        beats = [(0.4, -25), (0.6, -45)] * 20
+        levels = self._levels((6, -76), *beats, (60, -20), (3, -76), (60, -20), (5, -76))
+
+        music_start, gaps = find_gaps(levels)
+
+        self.assertAlmostEqual(music_start, 6, delta=0.3)
+        starts = [track["start"] for track in suggest_tracks([], music_start, gaps, 154)]
+        self.assertEqual([round(start) for start in starts], [6, 89])
+
+    def test_recording_may_start_in_the_music(self):
+        self.assertEqual(find_gaps(self._levels((60, -20), (5, -70)))[0], 0)
+
+    def test_exact_listed_length_corrects_the_start(self):
+        # Handling noise from 2 to 12 seconds, then the music.
+        levels = self._levels((2, -76), (10, -28), (4, -76), (100, -20), (3, -76), (80, -20), (9, -76))
+        music_start, gaps = find_gaps(levels)
+        self.assertAlmostEqual(music_start, 2, delta=0.3)
+
+        def start(*lengths):
+            return confirm_start(levels, [{"duration_seconds": n} for n in lengths], music_start, gaps)
+
+        self.assertAlmostEqual(start(100, 80), 16, delta=0.3)
+        self.assertEqual(start(90, 80), music_start)  # fits nowhere, so not trusted
+        self.assertEqual(start(None, 80), music_start)
+        self.assertAlmostEqual(start(183), 16, delta=0.3)  # one track up to the run-out
+        self.assertEqual(confirm_start(levels, [], music_start, gaps), music_start)
 
     def test_listed_lengths_do_not_accumulate_errors(self):
         def gap(end, depth=35):

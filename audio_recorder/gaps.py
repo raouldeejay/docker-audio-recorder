@@ -20,7 +20,13 @@ CLEAR_GAP = 1.0  # needed when no listed length confirms the gap
 CLEAR_DEPTH = 20.0
 OBVIOUS_DEPTH = 30.0  # trusted over a listed length that is far off
 MIN_TRACK = 20.0
-NEEDLE_DROP = 3.0  # a louder burst this short still belongs to the lead-in
+SUSTAINED = 3.0  # seconds; needle drops and handling noise are shorter
+ABOVE_LEAD_IN = 20.0  # dB
+QUIET_INTRO = 30.0  # dB an intro may be below the music around it
+RISE = 8.0  # dB above the preceding second for a possible music start
+EXACT_LENGTH = 2.0  # a listed length this close confirms a start
+WRONG_LENGTH = 4.0  # a start this far off gives way to a confirmed one
+LATEST_START = 90.0
 PRE_ROLL = 0.2  # start tracks slightly before the music
 TYPICAL_PAUSE = 2.0  # listed lengths leave out the pause
 
@@ -67,25 +73,96 @@ def find_gaps(levels):
             regions.append((start, index))
             start = None
 
-    music_start = 0.0
-    lead_in_end = 0
+    first = _held_start(smooth, music)
     gaps = []
     for start, end in regions:
-        in_lead_in = (start - lead_in_end) * HOP < NEEDLE_DROP and not gaps
-        if in_lead_in:
-            lead_in_end = end
-        found = _noise_run(smooth, music, start, end)
-        if found is None:
+        if start < first or end == len(smooth):
             continue
-        if in_lead_in:
-            # Step over needle-up noise to the groove.
-            while (later := _noise_run(smooth, music, found[1], end, steady=True)) is not None:
-                found = later
-            music_start = found[1] * HOP
-        elif end < len(smooth):
+        found = _noise_run(smooth, music, start, end)
+        if found is not None:
             run_start, run_end, depth = found
             gaps.append({"start": run_start * HOP, "end": run_end * HOP, "depth": depth})
-    return music_start, gaps
+    return first * HOP, gaps
+
+
+def confirm_start(levels, tracks, music_start, gaps):
+    """Return the music start, corrected if the first listed length proves it wrong.
+
+    Listed lengths are often wrong, so one only counts when it matches the time
+    from a possible start to a clear gap or the end of the music almost exactly.
+    """
+    length = tracks[0].get("duration_seconds") if tracks else None
+    if not length or not levels:
+        return music_start
+    smooth = [median(levels[max(0, i - 3):i + 4]) for i in range(len(levels))]
+    if len(tracks) > 1:
+        ends = [
+            gap["start"] for gap in gaps
+            if gap["end"] - gap["start"] >= CLEAR_GAP and gap["depth"] >= CLEAR_DEPTH
+        ]
+    else:
+        ends = [_music_end(smooth)]
+
+    def error(start):
+        return min((abs(end - start - length) for end in ends), default=float("inf"))
+
+    if error(music_start) <= WRONG_LENGTH:
+        return music_start
+    best = min(_possible_starts(smooth), key=error, default=music_start)
+    return best if error(best) <= EXACT_LENGTH else music_start
+
+
+def _held_start(smooth, music):
+    """Return the first block from which sound is held, not just touched."""
+    window = round(SUSTAINED / HOP)
+
+    def first_held(limits):
+        loud = [level >= limit for level, limit in zip(smooth, limits)]
+        for index in range(len(loud) - window):
+            if loud[index] and sum(loud[index:index + window]) >= window * 0.6:
+                return index
+        return 0
+
+    usual = [reference - BELOW_MUSIC for reference in music]
+    first = first_held(usual)
+    # Quiet or sparse intros are far below the music but also far above the
+    # lead-in, if the recording has one.
+    half = round(0.5 / HOP)
+    lead_in = min((median(smooth[i:i + half]) for i in range(0, first, half)), default=None)
+    if lead_in is None:
+        return first
+    return first_held([
+        min(limit, max(lead_in + ABOVE_LEAD_IN, reference - QUIET_INTRO))
+        for limit, reference in zip(usual, music)
+    ])
+
+
+def _possible_starts(smooth):
+    """Return times in seconds where the level rises and stays up."""
+    second = round(1 / HOP)
+    rises = []
+    for index in range(second, min(len(smooth) - 2 * second, round(LATEST_START / HOP))):
+        rise = median(smooth[index:index + 2 * second]) - median(smooth[index - second:index])
+        rises.append((rise, index))
+    starts = []
+    for rise, index in sorted(rises, reverse=True):
+        if rise < RISE:
+            break
+        if all(abs(index - other) >= second for other in starts):
+            starts.append(index)
+    return [index * HOP for index in starts]
+
+
+def _music_end(smooth):
+    """Return where the last sound above the run-out noise ends, in seconds."""
+    second = round(1 / HOP)
+    floor = min(
+        median(smooth[i:i + second]) for i in range(max(0, len(smooth) - 30 * second), len(smooth), second)
+    )
+    for index in range(len(smooth) - 1, second, -1):
+        if smooth[index] > floor + 10 and median(smooth[index - second:index]) > floor + 10:
+            return index * HOP
+    return len(smooth) * HOP
 
 
 def suggest_tracks(tracks, music_start, gaps, duration, origin=None):

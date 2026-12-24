@@ -76,7 +76,7 @@ The filesystem is the only store; there is no database. Each recording can have 
 
 Click detection (`audio_recorder/clicks.py`) only locates clicks; repair (`audio_recorder/repair.py`) must never touch samples outside the listed regions, and never writes to the source recording. Unconfirmed `auto` clicks are repaired only when they repeat every turn (`_repairable`). It works on 1 ms block peaks because pure Python cannot visit every sample of a side on a Pi. When changing `find_scratches`, compare 1.8 s and 1.333 s with unrelated intervals on real recordings: four beats at 133 or 180 BPM last exactly one turn.
 
-Track suggestions (`audio_recorder/gaps.py`) judge gaps against nearby music and their own noise floor, because vinyl gaps are never silent. Check changes against real recordings, not only synthetic tests.
+Track suggestions (`audio_recorder/gaps.py`) judge gaps against nearby music and their own noise floor, because vinyl gaps are never silent. Listed Discogs lengths can be off by 50 seconds, so `confirm_start` lets one move the first track only on a near-exact match. Check changes against real recordings, not only synthetic tests.
 
 Track export (`audio_recorder/splitting.py`) reads the source once in a single FFmpeg run and cuts by sample number, so lossless tracks stay bit-identical. It builds in a hidden `.split-*` folder and renames it when finished.
 

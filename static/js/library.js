@@ -1,5 +1,5 @@
-import { closeClicks, initClicks, openClicks } from "./clicks.js?v=meters-3";
-import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=meters-3";
+import { closeClicks, initClicks, openClicks } from "./clicks.js?v=rip-1";
+import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=rip-1";
 import {
   closeMarkers,
   drawMarkerLines,
@@ -7,8 +7,9 @@ import {
   initMarkers,
   openMarkers,
   renderMarkers,
-} from "./markers.js?v=meters-3";
-import { drawWaveform } from "./waveform.js?v=meters-3";
+} from "./markers.js?v=rip-1";
+import { closeRip, openRip } from "./rip.js?v=rip-1";
+import { drawWaveform } from "./waveform.js?v=rip-1";
 
 const list = document.getElementById("recordingList");
 const status = document.getElementById("libraryStatus");
@@ -256,6 +257,7 @@ function stopPlayback(clear = false) {
     closeMarkers();
     closeClicks();
     closeLoudness();
+    closeRip();
   }
   renderPlaybackTransport();
 }
@@ -280,6 +282,7 @@ function togglePlayback(recording, button) {
   openMarkers(recording.path);
   openClicks(recording.path);
   openLoudness(recording.path);
+  openRip(recording);
   player.play().catch(error => {
     setStatus(error.message || "Playback failed", true);
     stopPlayback(true);

@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=meters-3"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=rip-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -637,6 +637,10 @@
                     <input id="metadataDiscogsSide" type="text" placeholder="Discogs side" aria-label="Discogs side">
                 </div>
             </details>
+            <details class="recording-metadata">
+                <summary id="ripSummary">Rip details</summary>
+                <div id="ripFields" class="rip-form"></div>
+            </details>
             <div class="recording-settings-summary" aria-label="Recording settings">
                 <div class="recording-settings-row">
                     <span id="summaryDevice" class="recording-settings-value" title="Capture device">Loading…</span>
@@ -860,6 +864,15 @@
                     </div>
                 </div>
                 <ol id="loudnessHistory" class="library-player-time" aria-label="Processing history" hidden></ol>
+            </details>
+            <details id="ripPanel" class="marker-panel" hidden>
+                <summary>Rip details</summary>
+                <p id="ripCapture" class="library-player-time"></p>
+                <div id="ripLibraryFields" class="rip-form"></div>
+                <div class="marker-actions">
+                    <button id="ripSave" type="button">Save to recording</button>
+                    <a id="ripDiscogs" target="_blank" rel="noopener noreferrer" hidden>View release on Discogs</a>
+                </div>
             </details>
         </div>
     </section>
@@ -1543,6 +1556,7 @@ function startRecording() {
             bitdepth,
             format,
             metadata,
+            rip: window.recordingRipDetails?.(),
             discogs_context: discogsRecordingContext(),
             filename_template: filenameTemplate,
             filename_template_value: filenameTemplateValue,

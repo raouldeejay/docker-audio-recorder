@@ -13,6 +13,7 @@ import subprocess
 from operator import mul
 
 from audio_recorder.recording import WavRecorder
+from audio_recorder.tags import ffmpeg_tag_args, write_tags
 
 ORDER = 32  # samples the model looks back
 CONTEXT = 1000  # samples on each side used to learn the model
@@ -20,9 +21,10 @@ DAMAGE = 6.0  # times the normal prediction error; below this a channel is fine
 MAX_REGION = 0.02  # seconds; longer holes cannot be rebuilt believably
 
 
-def repair_copy(source, target, clicks):
+def repair_copy(source, target, clicks, make_tags=None):
     """Write a copy of source with only the given clicks repaired.
 
+    make_tags gets the number of changed clicks and returns the copy's tags.
     Returns how many clicks were changed.
     """
     suffix = source.suffix.lower()
@@ -30,7 +32,10 @@ def repair_copy(source, target, clicks):
         with open(source, "rb") as handle:
             _find_pcm(handle)  # reject unsupported files before copying
         shutil.copyfile(source, target)
-        return _repair_pcm_file(target, clicks)
+        repaired = _repair_pcm_file(target, clicks)
+        if make_tags:
+            write_tags(target, make_tags(repaired))
+        return repaired
 
     pcm = target.with_name(f"{target.name}.wav")
     try:
@@ -38,7 +43,7 @@ def repair_copy(source, target, clicks):
         repaired = _repair_pcm_file(pcm, clicks)
         _ffmpeg(
             "-i", pcm, "-i", source, "-map", "0:a:0", "-map_metadata", "1",
-            "-c:a", "flac", "-f", "flac", target,
+            *ffmpeg_tag_args(make_tags(repaired) if make_tags else {}), "-c:a", "flac", "-f", "flac", target,
         )
         return repaired
     finally:

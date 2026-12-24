@@ -5,19 +5,11 @@ import re
 import subprocess
 
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.tags import ffmpeg_tag_args, file_tags
 
 MAX_TITLE_BYTES = 180
 # Lossless sources are written with their own codec, so samples stay identical.
 LOSSY_ENCODERS = {"mp3": ("libmp3lame", "-b:a", "320k")}
-TAGS = {
-    "title": "title",
-    "track_artist": "artist",
-    "artist": "album_artist",
-    "release_title": "album",
-    "release_year": "date",
-    "track_position": "track",
-    "disc_number": "disc",
-}
 
 
 def plan_sections(markers, duration):
@@ -39,8 +31,8 @@ def plan_sections(markers, duration):
     return sections
 
 
-def plan_tracks(sections, metadata):
-    """Add a filename stem and sidecar metadata to every section."""
+def plan_tracks(sections, metadata, history=()):
+    """Add a filename stem, sidecar metadata, and file tags to every section."""
     discogs = metadata.get("discogs") or {}
     listed = list(discogs.get("tracks", []))
     # With one marker per listed track, order is enough even if labels were edited.
@@ -80,11 +72,13 @@ def plan_tracks(sections, metadata):
         name = title
         if artist and artist != metadata.get("artist"):
             name = f"{artist} - {title}"
+        track = {key: value for key, value in track.items() if value}
         planned.append({
             "start": start,
             "end": end,
             "stem": f"{_filename_text(prefix)}. {_filename_text(name)}",
-            "metadata": {key: value for key, value in track.items() if value},
+            "metadata": track,
+            "tags": file_tags(track, history),
         })
     # Release order can repeat positions; filenames must not collide.
     stems = [track["stem"].casefold() for track in planned]
@@ -120,9 +114,7 @@ def export_command(recording, folder, tracks, codec, rate):
             section += f":end_sample={round(track['end'] * rate)}"
         command += ["-map", "0:a:0", "-map_metadata", "-1", "-af", f"{section},asetpts=PTS-STARTPTS"]
         command += ["-c:a", *LOSSY_ENCODERS.get(codec, (codec,))]
-        for field, tag in TAGS.items():
-            if track["metadata"].get(field):
-                command += ["-metadata", f"{tag}={track['metadata'][field]}"]
+        command += ffmpeg_tag_args(track["tags"])
         if recording.suffix.lower() in (".aif", ".aiff"):
             command += ["-write_id3v2", "1"]
         command.append(str(folder / f"{track['stem']}{recording.suffix}"))

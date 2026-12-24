@@ -4,6 +4,8 @@ import json
 import subprocess
 from array import array
 
+from audio_recorder.tags import ffmpeg_tag_args
+
 FULL_SCALE = 2 ** 31
 BLOCK_SAMPLES = 8192
 MOMENT_GAP = 0.05  # seconds; clipped samples closer together count as one moment
@@ -59,7 +61,7 @@ def find_clipping(path, gain):
     }
 
 
-def write_gain_copy(source, target, gain, comment):
+def write_gain_copy(source, target, gain, tags):
     """Write source with a gain in dB in its own format. Peaks past full scale are cut."""
     _, _, depth = _probe(source)
     codec = CODECS.get(source.suffix.lower(), {}).get(depth)
@@ -71,7 +73,7 @@ def write_gain_copy(source, target, gain, comment):
     command = [
         "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(source), "-map", "0:a:0",
         "-af", f"aformat=sample_fmts=dbl,volume={gain:.4f}dB:precision=double,aresample=osf={convert}",
-        "-c:a", codec, "-map_metadata", "0", "-metadata", f"comment={comment}",
+        "-c:a", codec, "-map_metadata", "0", *ffmpeg_tag_args(tags),
     ]
     if codec == "flac" and depth == 24:
         command += ["-bits_per_raw_sample", "24"]

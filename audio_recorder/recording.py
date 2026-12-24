@@ -9,6 +9,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from audio_recorder.tags import ffmpeg_tag_args, write_tags
+
 MAX_RECORDING_PATH_DEPTH = 8
 MAX_RECORDING_SEGMENT_BYTES = 255
 
@@ -325,12 +327,25 @@ def convert_aiff_to_wav(source_path, target_path):
     return target_path
 
 
+def _tag_finished_file(path, tags):
+    """Write tags after the audio is safe on disk; return the error if that fails."""
+    if not tags:
+        return None
+    try:
+        write_tags(path, tags)
+    except (OSError, ValueError) as e:
+        return e
+    return None
+
+
 class WavRecorder:
     """Write capture PCM into a classic PCM WAV (fmt=1)."""
 
     format_name = "wav"
+    tag_error = None
 
-    def __init__(self, path, rate, channels, depth):
+    def __init__(self, path, rate, channels, depth, tags=None):
+        self.tags = tags
         self.path = path
         self.rate = int(rate)
         self.channels = int(channels)
@@ -357,6 +372,7 @@ class WavRecorder:
             )
             self._fh.flush()
             self._fh.close()
+            self.tag_error = _tag_finished_file(self.path, self.tags)
             return self.data_bytes
 
 
@@ -364,15 +380,16 @@ class AiffRecorder:
     """Write capture PCM as classic AIFF (big-endian PCM)."""
 
     format_name = "aiff"
+    tag_error = None
 
-    def __init__(self, path, rate, channels, depth):
+    def __init__(self, path, rate, channels, depth, tags=None):
+        self.tags = tags
         self.path = path
         self.rate = int(rate)
         self.channels = int(channels)
         self.depth = int(depth)
         self.data_bytes = 0
         self._lock = threading.Lock()
-        self.metadata = {}
         self._fh = open(path, "wb", buffering=1024 * 1024)
         self._fh.write(_aiff_header(self.rate, self.channels, self.depth, data_bytes=0))
 
@@ -394,6 +411,7 @@ class AiffRecorder:
             )
             self._fh.flush()
             self._fh.close()
+            self.tag_error = _tag_finished_file(self.path, self.tags)
             return self.data_bytes
 
 
@@ -402,8 +420,9 @@ class FfmpegPcmRecorder:
 
     format_name = "audio"
     codec_args = ()
+    tag_error = None
 
-    def __init__(self, path, rate, channels, depth):
+    def __init__(self, path, rate, channels, depth, tags=None):
         self.path = path
         self.rate = int(rate)
         self.channels = int(channels)
@@ -428,6 +447,7 @@ class FfmpegPcmRecorder:
                 "-i",
                 "pipe:0",
                 *self.codec_args,
+                *ffmpeg_tag_args(tags or {}),
                 "-y",
                 path,
             ],

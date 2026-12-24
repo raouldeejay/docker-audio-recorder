@@ -86,6 +86,23 @@ AIFF and WAV are written as PCM directly from the shared capture router. FLAC
 The Library can also convert completed recordings to FLAC or MP3 while
 retaining their metadata sidecar.
 
+### Rip details
+
+**Rip details** on the Recording page stores who made the rip, the turntable,
+cartridge, preamp, interface, and notes. They stay filled in for the next
+recording, and presets can be shared by every browser that uses the app. The
+date, sample rate, bit depth, and input are added automatically.
+
+The details go into the metadata sidecar and, together with the title, artist,
+release, processing history, and Discogs link, into the tags of the file itself.
+**Your name is part of those tags, so anyone you share the file with can read it.**
+Leave the field empty to keep it out.
+
+Rip details can be changed later in the Library. That updates the sidecar only:
+the recording and its own tags stay as they are, while copies, conversions, and
+exported tracks made afterwards get the new details. Presets are stored in
+`.rip-presets.json` in the recordings directory.
+
 ### Markers
 
 Open **Markers** under the Library player to add split points at the playhead,
@@ -320,8 +337,9 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
   - [x] Measure integrated LUFS and true peak, and show the gain needed
   - [x] If the target would clip, show how much and continue only after approval
   - [x] Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
-- [ ] Add recorded releases to Discogs from the app, and show which ones are already there
-- [ ] Rip details in metadata and file tags: who made the rip, the gear used (turntable, cartridge, preamp, interface), and notes, from reusable presets and together with the processing history
+- [ ] Add recorded releases to Discogs from the app, to a collection folder of your choice (or a list, if the Discogs API allows adding to one), and show which ones are already there
+- [x] Link to the Discogs release in file tags and the Library
+- [x] Rip details in metadata and file tags: who made the rip, the gear used (turntable, cartridge, preamp, interface), and notes, from reusable presets and together with the processing history
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration

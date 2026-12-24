@@ -72,7 +72,7 @@ A new format needs changes in `normalize_file_format`, `clean_recording_filename
 
 The filesystem is the only store; there is no database. Each recording can have sibling files. `RECORDING_SIDECARS` in `app.py` lists them so rename, convert, and delete keep them together:
 
-- `<recording>.json`: user metadata plus optional Discogs release/side context. Written before recording starts and removed if the start fails.
+- `<recording>.json`: user metadata plus optional Discogs release/side context. Written before recording starts and removed if the start fails. Its `rip` object (`audio_recorder/rip.py`) mixes fields a person fills in with capture settings that only the recorder may set.
 - `<recording>.waveform.json`: peaks saved when recording stops. Generated on first view for older files, but never during a recording.
 - `<recording>.labels.txt`: markers, stored directly as an Audacity label file (`audio_recorder/markers.py`). Neither Audacity nor Ableton Live is known to read markers embedded in WAV or AIFF.
 - `<recording>.loudness.json`: EBU R128 measurement, ignored when the file size or modification time no longer matches.
@@ -81,6 +81,8 @@ The filesystem is the only store; there is no database. Each recording can have 
 Click detection (`audio_recorder/clicks.py`) only locates clicks; repair (`audio_recorder/repair.py`) must never touch samples outside the listed regions, and never writes to the source recording. Unconfirmed `auto` clicks are repaired only when they repeat every turn (`_repairable`). It works on 1 ms block peaks because pure Python cannot visit every sample of a side on a Pi. When changing `find_scratches`, compare 1.8 s and 1.333 s with unrelated intervals on real recordings: four beats at 133 or 180 BPM last exactly one turn.
 
 Loudness copies (`audio_recorder/gain.py`) apply one gain and cut at full scale. The server refuses to clip unless the request repeats the exact number of clipped samples it reported. Processed copies append a step to `history` in the metadata sidecar; use `_processed_copy_paths()` and `_finish_processed_copy()` for new kinds of processing.
+
+File tags are always built from the sidecar with `file_tags()` (`audio_recorder/tags.py`); use `_recording_tags()` for any new kind of output file. `write_tags()` adds them to WAV and AIFF behind the audio without rewriting it, so a tagging failure can never damage a recording. Never retag an existing recording: editing its details changes only the sidecar.
 
 Track suggestions (`audio_recorder/gaps.py`) judge gaps against nearby music and their own noise floor, because vinyl gaps are never silent. Listed Discogs lengths can be off by 50 seconds, so `confirm_start` lets one move the first track only on a near-exact match. Check changes against real recordings, not only synthetic tests.
 

@@ -875,3 +875,39 @@
   margin: 0.5rem 0 0;
   padding-left: 1.25rem;
 }
+
+.rip-form {
+  margin-top: 0.5rem;
+}
+
+.rip-form > select,
+.rip-form textarea {
+  width: 100%;
+  min-width: 0;
+}
+
+.rip-form textarea {
+  grid-column: 1 / -1;
+  resize: vertical;
+  font: inherit;
+}
+
+.rip-form .marker-actions input {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.rip-warning,
+.rip-status {
+  margin: 0.5rem 0 0;
+  color: var(--sl-color-neutral-600);
+  font-size: 0.8rem;
+}
+
+.rip-status:empty {
+  display: none;
+}
+
+.rip-status.is-error {
+  color: var(--sl-color-danger-700);
+}

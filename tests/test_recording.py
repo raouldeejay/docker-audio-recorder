@@ -38,6 +38,7 @@ from audio_recorder.loudness import measure_loudness
 from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
 from audio_recorder.gain import find_clipping, write_gain_copy
+from audio_recorder.tags import file_tags, write_tags
 from audio_recorder.gaps import HOP, confirm_start, find_gaps, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import plan_sections, plan_tracks
@@ -909,7 +910,7 @@ class LoudnessCopyTests(unittest.TestCase):
             with self.subTest(name=name, depth=depth):
                 source, left = self._write(name, depth=depth)
                 target = source.with_stem("copy")
-                write_gain_copy(source, target, 6, "note")
+                write_gain_copy(source, target, 6, {"comment": "note"})
                 copied = self._samples(target)[::2]
                 self.assertEqual(len(copied), len(left))
                 step = 1 << (32 - depth)
@@ -927,7 +928,7 @@ class LoudnessCopyTests(unittest.TestCase):
         self.assertAlmostEqual(clipping["worst_at"], 0.0, delta=0.1)
 
         target = self.root / "loud.wav"
-        write_gain_copy(source, target, 6, "note")
+        write_gain_copy(source, target, 6, {"comment": "note"})
         copied = self._samples(target)[::2]
         self.assertEqual(copied[1000] >> 8, 2 ** 23 - 1)
         self.assertEqual(copied[1001] >> 8, -2 ** 23)
@@ -1623,6 +1624,138 @@ class RecordingLibraryApiTests(unittest.TestCase):
         )
         self.assertEqual(active.status_code, 409)
 
+    def _tags(self, path):
+        found = json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(path)],
+            capture_output=True, text=True, check=True,
+        ).stdout)["format"].get("tags", {})
+        return {key.lower(): value for key, value in found.items()}
+
+    def _pcm(self, path):
+        return subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "s24le", "-c:a", "pcm_s24le", "-"],
+            capture_output=True, check=True,
+        ).stdout
+
+    def test_recorders_write_tags_without_changing_audio(self):
+        tags = file_tags({
+            "title": "Één",
+            "artist": "Band",
+            "discogs_release_id": "42",
+            "rip": {"by": "Someone", "turntable": "SL-1200", "notes": "wet\nclean",
+                    "date": "2026-12-24T20:00:00+01:00", "sample_rate": 96000, "bit_depth": 24},
+        })
+        for channels in (1, 2):
+            pcm = random.Random(2).randbytes(3 * channels * 9601)
+            for extension, recorder_class in (
+                ("wav", WavRecorder), ("aiff", AiffRecorder), ("flac", FlacRecorder)
+            ):
+                with self.subTest(extension=extension, channels=channels):
+                    path = Path(self.root.name, f"tagged{channels}.{extension}")
+                    recorder = recorder_class(str(path), 96000, channels, 24, tags)
+                    recorder.write(pcm)
+                    recorder.close()
+                    self.assertIsNone(recorder.tag_error)
+                    self.assertTrue(self._pcm(path) == pcm, "audio differs")
+                    found = self._tags(path)
+                    self.assertEqual(found["title"], "Één")
+                    self.assertEqual(found["artist"], "Band")
+                    self.assertEqual(found["encoded_by"], "Someone")
+                    self.assertEqual(
+                        found["comment"],
+                        "Ripped by Someone on 2026-12-24; Turntable: SL-1200; "
+                        "Captured at 96 kHz, 24-bit; wet clean; "
+                        "https://www.discogs.com/release/42",
+                    )
+                    if extension == "flac":
+                        continue
+                    size = path.stat().st_size
+                    order = "little" if extension == "wav" else "big"
+                    self.assertEqual(int.from_bytes(path.read_bytes()[4:8], order), size - 8)
+                    write_tags(path, tags)
+                    self.assertEqual(path.stat().st_size, size, "tags must be replaced")
+                    write_tags(path, {"title": "New"})
+                    self.assertEqual(self._tags(path), {"title": "New"})
+                    self.assertTrue(self._pcm(path) == pcm, "audio differs after retagging")
+
+    def test_replaces_tags_that_ffmpeg_put_before_the_audio(self):
+        source, path = Path(self.root.name, "a.wav"), Path(self.root.name, "b.wav")
+        recorder = WavRecorder(str(source), 48000, 2, 24)
+        recorder.write(b"\x01\x02\x03" * 9600)
+        recorder.close()
+        write_gain_copy(source, path, 0, {"comment": "old", "title": "Old"})
+        audio = self._pcm(path)
+        write_tags(path, {"comment": "new"})
+        self.assertEqual(self._tags(path).get("comment"), "new")
+        self.assertNotIn("title", self._tags(path))
+        self.assertEqual(self._pcm(path), audio)
+
+    def test_a_full_disk_while_tagging_keeps_the_recording_valid(self):
+        path = Path(self.root.name, "full.aiff")
+        recorder = AiffRecorder(str(path), 48000, 2, 24, {"title": "A"})
+        recorder.write(b"\x01\x02\x03" * 9600)
+        with patch("audio_recorder.recording.write_tags", side_effect=OSError("disk full")):
+            self.assertEqual(recorder.close(), 28800)
+        self.assertIsInstance(recorder.tag_error, OSError)
+        self.assertEqual(self._pcm(path), b"\x01\x02\x03" * 9600)
+
+    def test_rip_presets_are_saved_replaced_and_deleted(self):
+        def post(**body):
+            return self.client.post("/api/rip-presets", json=body)
+
+        self.assertEqual(self.client.get("/api/rip-presets").json, {"presets": []})
+        post(name="Home", rip={"by": "A"})
+        saved = post(name="home", rip={"by": "B", "unknown": "x"})
+        self.assertEqual(saved.json, {"presets": [{"name": "home", "rip": {"by": "B"}}]})
+        for body in ({"name": "", "rip": {"by": "A"}}, {"name": "x", "rip": {}},
+                     {"name": "x", "rip": {"by": 3}}, {"name": "x", "rip": {"by": "a" * 81}}):
+            self.assertEqual(post(**body).status_code, 400, body)
+        self.assertEqual(self.client.get("/api/recordings").json["recordings"], [])
+        delete = lambda: self.client.delete("/api/rip-presets", json={"name": "home"})
+        self.assertEqual(delete().json, {"presets": []})
+        self.assertEqual(delete().status_code, 404)
+
+    def test_a_damaged_preset_file_is_not_overwritten(self):
+        path = Path(self.root.name, ".rip-presets.json")
+        path.write_text("{broken")
+        response = self.client.post("/api/rip-presets", json={"name": "x", "rip": {"by": "A"}})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(path.read_text(), "{broken")
+
+    def test_edited_rip_details_reach_every_new_copy(self):
+        path = Path(self.root.name, "side.aiff")
+        recorder = AiffRecorder(str(path), 48000, 2, 24)
+        recorder.write(b"\x01\x02\x03" * 96000)
+        recorder.close()
+        original = path.read_bytes()
+        sidecar = Path(f"{path}.json")
+        capture = {"date": "2026-12-24T20:00:00+01:00", "sample_rate": 48000, "bit_depth": 24}
+        history = [{"action": "repair", "clicks": 3, "source": "raw.aiff"}]
+        sidecar.write_text(json.dumps({"title": "Side", "rip": capture, "history": history}))
+
+        response = self.client.post("/api/recordings/rip", json={
+            "path": "side.aiff",
+            "rip": {"by": "Someone", "cartridge": "Ortofon", "date": "1999", "sample_rate": 1},
+        })
+        self.assertEqual(
+            response.json["rip"], {**capture, "by": "Someone", "cartridge": "Ortofon"}
+        )
+        self.assertEqual(json.loads(sidecar.read_text())["history"], history)
+        self.assertEqual(path.read_bytes(), original)
+
+        Path(f"{path}.labels.txt").write_text("0\t0\tSong\n")
+        self.client.post("/api/recordings/convert", json={"path": "side.aiff", "format": "mp3"})
+        self.client.post("/api/recordings/tracks", json={"path": "side.aiff"})
+        for name in ("side.mp3", "side/01. Song.aiff"):
+            with self.subTest(name=name):
+                target = Path(self.root.name, name)
+                self.assertEqual(
+                    json.loads(Path(f"{target}.json").read_text())["rip"], response.json["rip"]
+                )
+                comment = self._tags(target)["comment"]
+                self.assertIn("Ripped by Someone on 2026-12-24; Cartridge: Ortofon", comment)
+                self.assertIn("3 clicks repaired from raw.aiff", comment)
+
     def test_exported_tracks_are_sample_exact(self):
         rate = 96000
         frames = rate * 2
@@ -1764,7 +1897,9 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.assertEqual(second["path"], "side (repaired 2).wav")
         self.assertEqual(path.read_bytes(), original)
         copy = Path(self.root.name, result["path"]).read_bytes()
-        self.assertEqual(len(copy), len(original))
+        # Only tags may follow the audio, and only the header holds the new file size.
+        self.assertIn(b"clicks repaired from", copy[len(original):])
+        copy = original[:8] + copy[8:len(original)]
         changed = [i for i in range(44, len(copy)) if copy[i] != original[i]]
         self.assertGreaterEqual((changed[0] - 44) // 4, round(clicks[1]["start"] * 48000))
         self.assertLess((changed[-1] - 44) // 4, round(clicks[1]["end"] * 48000))

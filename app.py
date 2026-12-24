@@ -53,12 +53,21 @@ from audio_recorder.live_meter import LiveMeter
 from audio_recorder.loudness import measure_loudness
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.repair import repair_copy, write_preview
+from audio_recorder.rip import (
+    PRESETS_FILENAME,
+    capture_details,
+    delete_preset,
+    normalize_rip,
+    read_presets,
+    save_preset,
+)
 from audio_recorder.splitting import (
     export_command,
     plan_sections,
     plan_tracks,
     probe_audio,
 )
+from audio_recorder.tags import ffmpeg_tag_args, file_tags
 from audio_recorder.waveform import PeakAccumulator, decode_peaks, downsample_points
 
 app = Flask(__name__)
@@ -1061,6 +1070,9 @@ def _read_recording_metadata(recording):
             discogs_context = _normalize_discogs_context(payload["discogs"])
             if discogs_context is not None:
                 metadata["discogs"] = discogs_context
+        rip = {**normalize_rip(payload.get("rip")), **capture_details(payload.get("rip"))}
+        if rip:
+            metadata["rip"] = rip
         return metadata
     except (OSError, ValueError, json.JSONDecodeError) as e:
         _log(f"Ignoring invalid metadata sidecar {sidecar}: {e}")
@@ -1079,6 +1091,14 @@ def _read_recording_history(recording):
     if not isinstance(history, list):
         return []
     return [step for step in history if isinstance(step, dict)]
+
+
+def _recording_tags(recording, step=None):
+    """Return tags for a new file made from this recording by an optional step."""
+    history = _read_recording_history(recording)
+    if step:
+        history = [*history, {**step, "source": recording.name}]
+    return file_tags(_read_recording_metadata(recording), history)
 
 
 def _write_recording_metadata(recording, metadata, discogs_context=None, history=None):
@@ -1220,9 +1240,9 @@ def _conversion_target_path(recording, target_format):
     return candidate
 
 
-def _ffmpeg_conversion_command(recording, temporary, target_format):
+def _ffmpeg_conversion_command(recording, temporary, target_format, tags=None):
     """Build a native FFmpeg command or a Docker-backed local fallback."""
-    codec_args = CONVERSION_FORMATS[target_format]
+    codec_args = (*CONVERSION_FORMATS[target_format], *ffmpeg_tag_args(tags or {}))
     if shutil.which("ffmpeg"):
         return [
             "ffmpeg",
@@ -1270,7 +1290,9 @@ def _convert_recording(recording, target_format):
     target = _conversion_target_path(recording, target_format)
     temporary = target.with_name(f".{target.stem}.tmp{target.suffix}")
     try:
-        command = _ffmpeg_conversion_command(recording, temporary, target_format)
+        command = _ffmpeg_conversion_command(
+            recording, temporary, target_format, _recording_tags(recording)
+        )
         completed = subprocess.run(
             command,
             stdout=subprocess.DEVNULL,
@@ -1301,7 +1323,7 @@ def _export_tracks(recording):
     metadata = _read_recording_metadata(recording)
     history = _read_recording_history(recording)
     tracks = plan_tracks(
-        plan_sections(_read_recording_markers(recording), duration), metadata
+        plan_sections(_read_recording_markers(recording), duration), metadata, history
     )
     if shutil.disk_usage(recording.parent).free < recording.stat().st_size * 1.1:
         raise RuntimeError("Not enough free disk space to export tracks")
@@ -1324,9 +1346,10 @@ def _export_tracks(recording):
         for track in tracks:
             _write_recording_metadata(
                 temporary / f"{track['stem']}{recording.suffix}",
-                _normalize_recording_metadata(
-                    {k: v for k, v in track["metadata"].items() if k != "discogs"}
-                ),
+                {
+                    **_normalize_recording_metadata(track["metadata"]),
+                    **{k: v for k, v in track["metadata"].items() if k == "rip"},
+                },
                 _normalize_discogs_context(track["metadata"].get("discogs")),
                 history,
             )
@@ -1351,7 +1374,9 @@ def _repair_recording(recording):
         raise ValueError("No confirmed or repeating clicks to repair")
     target, temporary = _processed_copy_paths(recording, "repaired")
     try:
-        repaired = repair_copy(recording, temporary, clicks)
+        repaired = repair_copy(recording, temporary, clicks, lambda count: _recording_tags(
+            recording, {"action": "repair", "clicks": count}
+        ))
         if not repaired:
             raise ValueError("None of these clicks stand out enough to repair")
         temporary.replace(target)
@@ -1423,20 +1448,16 @@ def _loudness_copy(recording, target_lufs, approved_samples):
 
     target, temporary = _processed_copy_paths(recording, label)
     clipped = clipping["samples"] if clipping else 0
-    comment = f"Loudness {gain:+.2f} dB from {recording.name}"
-    if clipped:
-        comment += f"; {clipped} samples clipped"
+    step = {"action": "loudness", "gain_db": gain, "clipped_samples": clipped}
     try:
-        write_gain_copy(recording, temporary, gain, comment)
+        write_gain_copy(recording, temporary, gain, _recording_tags(recording, step))
         result = measure_loudness(temporary)
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
     _finish_processed_copy(recording, target, {
-        "action": "loudness",
-        "gain_db": gain,
+        **step,
         "target_lufs": target_lufs,
-        "clipped_samples": clipped,
         "before": {key: measured[key] for key in ("integrated", "true_peak")},
         "after": {key: result[key] for key in ("integrated", "true_peak")},
     })
@@ -1465,7 +1486,7 @@ def _stop_capture_process_only():
     _flush_monitor_queues()
 
 
-def start_recording(filename, file_format="aiff"):
+def start_recording(filename, file_format="aiff", tags=None):
     """Start PCM file recording from shared arecord (WAV or AIFF)."""
     global wav_recorder, samplerate, channels, is_recording, bitdepth, recording_started_at
     global record_write_queue, record_writer_thread, record_writer_stop, recording_waveform
@@ -1488,13 +1509,13 @@ def start_recording(filename, file_format="aiff"):
 
     try:
         if file_format == "aiff":
-            wav_recorder = AiffRecorder(filepath, samplerate, channels, bitdepth)
+            wav_recorder = AiffRecorder(filepath, samplerate, channels, bitdepth, tags)
         elif file_format == "flac":
-            wav_recorder = FlacRecorder(filepath, samplerate, channels, bitdepth)
+            wav_recorder = FlacRecorder(filepath, samplerate, channels, bitdepth, tags)
         elif file_format == "mp3":
-            wav_recorder = Mp3Recorder(filepath, samplerate, channels, bitdepth)
+            wav_recorder = Mp3Recorder(filepath, samplerate, channels, bitdepth, tags)
         else:
-            wav_recorder = WavRecorder(filepath, samplerate, channels, bitdepth)
+            wav_recorder = WavRecorder(filepath, samplerate, channels, bitdepth, tags)
     except Exception as e:
         wav_recorder = None
         _log(f"Failed to open recording file: {e}")
@@ -1643,6 +1664,8 @@ def _stop_recording_unlocked():
     try:
         nbytes = rec.close()
         _log(f"Recording saved ({nbytes} bytes PCM) → {rec.path}")
+        if rec.tag_error:
+            _log(f"The audio is complete, but its tags could not be written: {rec.tag_error}")
         with waveform_lock:
             waveform = recording_waveform
             recording_waveform = None
@@ -2740,6 +2763,64 @@ def api_export_recording_markers():
         return jsonify({"error": str(e)}), 400
 
 
+def _capture_details_now():
+    """Return the date and settings of a capture that starts now."""
+    details = {
+        "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "sample_rate": samplerate,
+        "bit_depth": bitdepth,
+    }
+    if selector_numid is not None:
+        try:
+            source = get_input_source(card, selector_numid)
+            details["input"] = "SPDIF" if source == "IEC958 In" else source
+        except OSError as e:
+            _log(f"Could not read the input source for the rip details: {e}")
+    return capture_details(details)
+
+
+@app.route("/api/rip-presets", methods=["GET", "POST", "DELETE"])
+def api_rip_presets():
+    """List, save, or delete reusable rip details."""
+    root = _recordings_root_path()
+    payload = request.get_json(silent=True)
+    try:
+        if request.method == "GET":
+            return jsonify({"presets": read_presets(root)})
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid request")
+        if request.method == "POST":
+            return jsonify({"presets": save_preset(root, payload.get("name"), payload.get("rip"))})
+        return jsonify({"presets": delete_preset(root, payload.get("name"))})
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except OSError as e:
+        _log(f"Could not update {PRESETS_FILENAME}: {e}")
+        return jsonify({"error": "Presets could not be saved"}), 500
+
+
+@app.route("/api/recordings/rip", methods=["POST"])
+def api_recording_rip():
+    """Change the saved rip details; the audio file and its tags stay as they are."""
+    def update(recording, payload):
+        rip = normalize_rip(payload.get("rip"))
+        metadata = _read_recording_metadata(recording)
+        rip.update(capture_details(metadata.pop("rip", None)))
+        if rip:
+            metadata["rip"] = rip
+        discogs_context = metadata.pop("discogs", None)
+        history = _read_recording_history(recording)
+        if metadata or discogs_context or history:
+            _write_recording_metadata(recording, metadata, discogs_context, history)
+        else:
+            _recording_metadata_path(recording).unlink(missing_ok=True)
+        return jsonify({"rip": rip})
+
+    return _analysis_request(update)
+
+
 @app.route("/api/start", methods=["POST"])
 def api_start():
     with engine_lock:
@@ -2761,6 +2842,7 @@ def _api_start():
     try:
         metadata = _normalize_recording_metadata(payload.get("metadata"))
         discogs_context = _normalize_discogs_context(payload.get("discogs_context"))
+        rip = normalize_rip(payload.get("rip"))
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -2791,13 +2873,17 @@ def _api_start():
             init_continuous_audio_engine(samplerate, bitdepth)
 
     recording_path = _recordings_root_path() / filename
+    metadata["rip"] = {**rip, **_capture_details_now()}
+    if name:
+        metadata["rip"].setdefault("interface", name[:120])
     try:
         _write_recording_metadata(recording_path, metadata, discogs_context)
     except OSError as e:
         _log(f"Failed to save recording metadata: {e}")
         return jsonify({"error": "Failed to save recording metadata"}), 500
 
-    result = start_recording(filename, file_format=file_format)
+    tags = file_tags({**metadata, "discogs": discogs_context})
+    result = start_recording(filename, file_format=file_format, tags=tags)
     if result["status"] != "success":
         _recording_metadata_path(recording_path).unlink(missing_ok=True)
     status = "recording" if result["status"] == "success" else "error"

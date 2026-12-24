@@ -14,11 +14,16 @@ const info = document.getElementById("clickInfo");
 const previousButton = document.getElementById("clickPrevious");
 const nextButton = document.getElementById("clickNext");
 const listenButton = document.getElementById("clickListen");
+const previewButton = document.getElementById("clickPreview");
+const confirmButton = document.getElementById("clickConfirm");
+const repairButton = document.getElementById("clickRepair");
 const removeButton = document.getElementById("clickRemove");
 
 let player = null;
 let onError = () => {};
 let onInfo = () => {};
+let onRepaired = () => {};
+let preview = null;
 let activePath = null;
 let clicks = [];
 let current = -1;
@@ -41,6 +46,16 @@ async function request(url, method, body) {
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.error || "Click request failed");
   return payload;
+}
+
+/** Same rule as the server: unconfirmed single clicks are left alone. */
+function isRepairable(click) {
+  return !click.label.startsWith("auto") || click.label.endsWith("rpm");
+}
+
+function stopPreview() {
+  preview?.pause();
+  preview = null;
 }
 
 function describe(label) {
@@ -92,8 +107,12 @@ function render() {
   detectButton.disabled = busy;
   markButton.disabled = busy;
   removeButton.disabled = busy;
+  const repairable = clicks.filter(isRepairable).length;
+  repairButton.textContent = `Create repaired copy (${repairable})`;
+  repairButton.disabled = busy || !repairable;
   review.hidden = !click;
   if (!click) return;
+  confirmButton.disabled = busy || !click.label.startsWith("auto");
   previousButton.disabled = current === 0;
   nextButton.disabled = current === clicks.length - 1;
   info.textContent =
@@ -108,6 +127,7 @@ function select(index) {
 
 function goTo(index) {
   listenUntil = null;
+  stopPreview();
   select(index);
   player.currentTime = clicks[current].start;
 }
@@ -155,6 +175,40 @@ function mark() {
   });
 }
 
+function confirmClick() {
+  const click = clicks[current];
+  if (!click) return;
+  act("", async (path, isActive) => {
+    const payload = await request("/api/recordings/clicks/confirm", "POST", {
+      path, start: click.start,
+    });
+    if (isActive()) clicks = payload.clicks;
+  });
+}
+
+function listenRepaired() {
+  const click = clicks[current];
+  if (!click) return;
+  listenUntil = null;
+  player.pause();
+  stopPreview();
+  const query = new URLSearchParams({ path: activePath, start: click.start });
+  const audio = new Audio(`/api/recordings/clicks/preview?${query}`);
+  audio.volume = player.volume;
+  preview = audio;
+  audio.play().catch(error => {
+    if (preview === audio) onError(error.message || "Preview failed");
+  });
+}
+
+function repair() {
+  act("Creating a repaired copy… the original is not changed.", async path => {
+    const payload = await request("/api/recordings/clicks/repair", "POST", { path });
+    await onRepaired();  // refreshing the list clears the status line
+    onInfo(`Repaired ${payload.repaired} clicks in ${payload.path}. The original is not changed.`);
+  });
+}
+
 function remove() {
   const click = clicks[current];
   if (!click) return;
@@ -169,6 +223,7 @@ function remove() {
 function listen() {
   const click = clicks[current];
   if (!click) return;
+  stopPreview();
   player.currentTime = Math.max(0, click.start - LISTEN_MARGIN);
   listenUntil = click.end + LISTEN_MARGIN;
   player.play().catch(error => onError(error.message || "Playback failed"));
@@ -191,6 +246,7 @@ export function openClicks(path) {
 }
 
 export function closeClicks() {
+  stopPreview();
   activePath = null;
   clicks = [];
   current = -1;
@@ -200,11 +256,15 @@ export function closeClicks() {
 }
 
 export function initClicks(options) {
-  ({ player, onError, onInfo } = options);
+  ({ player, onError, onInfo, onRepaired } = options);
+  player.addEventListener("play", stopPreview);
   detectButton.addEventListener("click", detect);
   markButton.addEventListener("click", mark);
   removeButton.addEventListener("click", remove);
   listenButton.addEventListener("click", listen);
+  previewButton.addEventListener("click", listenRepaired);
+  confirmButton.addEventListener("click", confirmClick);
+  repairButton.addEventListener("click", repair);
   previousButton.addEventListener("click", () => goTo(current - 1));
   nextButton.addEventListener("click", () => goTo(current + 1));
   panel.addEventListener("toggle", drawCurrent);

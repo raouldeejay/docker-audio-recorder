@@ -3,6 +3,7 @@ import unittest
 from array import array
 import json
 import io
+import math
 import os
 import random
 import subprocess
@@ -30,6 +31,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
 from audio_recorder.gaps import HOP, find_gaps, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
@@ -577,6 +579,57 @@ class ClickTests(unittest.TestCase):
         with patch("audio_recorder.clicks.detect_clicks", return_value=clicks):
             found, speed = detect_all_clicks("a.wav", 48000, 20)
         self.assertEqual((found, speed), (weak, "33"))
+
+    def test_repair_supports_every_lossless_format(self):
+        noise = random.Random(2)
+        rate, at = 48000, 5000
+        clean = [
+            round(0.2 * 2 ** 31 * math.sin(i / 20) + noise.randint(-2 ** 20, 2 ** 20))
+            for i in range(10000)
+        ]
+        click = {"start": at / rate, "end": (at + 30) / rate}
+        for depth in (16, 24):
+            for suffix, recorder_class in ((".wav", WavRecorder), (".aiff", AiffRecorder), (".flac", None)):
+                with self.subTest(depth=depth, suffix=suffix), tempfile.TemporaryDirectory() as folder:
+                    frames = []
+                    for i, value in enumerate(clean):
+                        bad = value + (2 ** 30 if at <= i < at + 30 else 0)
+                        frames += [v >> (32 - depth) for v in (bad, value)]
+                    pcm = b"".join(v.to_bytes(depth // 8, "little", signed=True) for v in frames)
+                    source = Path(folder, f"a{suffix}")
+                    raw = source if recorder_class else Path(folder, "raw.wav")
+                    recorder = (recorder_class or WavRecorder)(str(raw), rate, 2, depth)
+                    recorder.write(pcm)
+                    recorder.close()
+                    if recorder_class is None:
+                        subprocess.run(["ffmpeg", "-v", "error", "-i", raw, source], check=True)
+                    target = Path(folder, f"b{suffix}")
+
+                    self.assertEqual(repair_copy(source, target, [click]), 1)
+
+                    decoded = subprocess.run(
+                        ["ffmpeg", "-v", "error", "-i", target, "-f", f"s{depth}le", "-"],
+                        capture_output=True, check=True,
+                    ).stdout
+                    size = 2 * depth // 8
+                    self.assertEqual(len(decoded), len(pcm))
+                    self.assertEqual(decoded[:at * size], pcm[:at * size])
+                    self.assertEqual(decoded[(at + 30) * size:], pcm[(at + 30) * size:])
+                    for i in range(at, at + 30):
+                        left = decoded[i * size:i * size + depth // 8]
+                        right = decoded[i * size + depth // 8:(i + 1) * size]
+                        value = int.from_bytes(left, "little", signed=True) << (32 - depth)
+                        self.assertLess(abs(value - clean[i]), 2 ** 24)
+                        self.assertEqual(right, pcm[i * size + depth // 8:(i + 1) * size])
+
+    def test_repair_rejects_mp3(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder, "a.mp3")
+            source.write_bytes(b"ID3" + bytes(100))
+            target = Path(folder, "b.mp3")
+            with self.assertRaises(ValueError):
+                repair_copy(source, target, [{"start": 0, "end": 0.001}])
+            self.assertFalse(target.exists())
 
     def test_marks_the_click_heard_just_before(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1287,6 +1340,53 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.assertEqual(waveform["points"][0], [0.25, 0.25])
         self.assertEqual(waveform["points"][-1], [0.75, 0.75])
         self.assertTrue(Path(f"{recording}.waveform.json").exists())
+
+    def test_repaired_copy_changes_only_approved_clicks(self):
+        path = Path(self.root.name, "side.wav")
+        write_clicky_wav(path, [2.0, 6.0, 9.0])
+        original = path.read_bytes()
+        base = "/api/recordings/clicks"
+        body = {"path": "side.wav"}
+        self.assertEqual(self.client.post(f"{base}/repair", json=body).status_code, 400)
+        Path(self.root.name, "side.wav.json").write_text('{"title": "One"}')
+        clicks = self.client.post(f"{base}/detect", json=body).get_json()["clicks"]
+        self.assertEqual(len(clicks), 3)
+        self.assertEqual(self.client.post(f"{base}/repair", json=body).status_code, 400)
+
+        chosen = {**body, "start": clicks[1]["start"]}
+        confirmed = self.client.post(f"{base}/confirm", json=chosen).get_json()["clicks"]
+        self.assertEqual(
+            [c["label"].split()[0] for c in confirmed], ["auto", "confirmed", "auto"]
+        )
+        again = self.client.post(f"{base}/detect", json=body).get_json()["clicks"]
+        self.assertEqual([c["label"].split()[0] for c in again], ["auto", "confirmed", "auto"])
+        preview = self.client.get(f"{base}/preview", query_string=chosen)
+        self.assertEqual(preview.data[:4], b"RIFF")
+        self.assertLess(self._peak(preview.data[44:]), 1000)
+
+        result = self.client.post(f"{base}/repair", json=body).get_json()
+        second = self.client.post(f"{base}/repair", json=body).get_json()
+
+        self.assertEqual(result, {"path": "side (repaired).wav", "repaired": 1})
+        self.assertEqual(second["path"], "side (repaired 2).wav")
+        self.assertEqual(path.read_bytes(), original)
+        copy = Path(self.root.name, result["path"]).read_bytes()
+        self.assertEqual(len(copy), len(original))
+        changed = [i for i in range(44, len(copy)) if copy[i] != original[i]]
+        self.assertGreaterEqual((changed[0] - 44) // 4, round(clicks[1]["start"] * 48000))
+        self.assertLess((changed[-1] - 44) // 4, round(clicks[1]["end"] * 48000))
+        self.assertLess(self._peak(copy[44 + 4 * 287990:44 + 4 * 288030]), 1000)
+        self.assertGreater(self._peak(copy[44:44 + 4 * 100000]), 10000)
+        self.assertTrue(Path(self.root.name, f"{result['path']}.json").exists())
+        self.assertEqual([p.name for p in Path(self.root.name).glob(".*")], [])
+
+        recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
+        recorder_app.is_recording = True
+        self.assertEqual(self.client.post(f"{base}/repair", json=body).status_code, 409)
+
+    @staticmethod
+    def _peak(pcm):
+        return max(abs(value) for value in array("h", pcm))
 
     def test_waveform_detail_covers_only_the_requested_section(self):
         self._write_wav("side.wav")

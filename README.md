@@ -124,6 +124,21 @@ only builds a list; it never changes audio.
 
 Clicks are stored as `<recording>.clicks.txt`, also an Audacity label file.
 
+### Click repair
+
+**Create repaired copy** writes `<recording> (repaired)` next to the original.
+The original is never changed, so it is always the backup: to undo a repair,
+remove the click from the list and create a new copy, or delete the copy.
+
+- Only repeating clicks, clicks you marked by hand, and clicks you approved with
+  **Confirm click** are repaired. Other automatic results are left alone.
+- **Listen repaired** plays the selected click after repair; **Listen** plays
+  the original.
+- Only samples inside those clicks are rebuilt, from the sound on both sides,
+  and only on the damaged channel. All other samples stay identical.
+- WAV, AIFF, and FLAC (16, 24, or 32-bit) are supported. MP3 is not, because it
+  would have to be re-encoded completely.
+
 ### Track export
 
 **Export tracks** writes one file per marker to a new folder named after the
@@ -236,7 +251,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [x] Export tracks from markers, keeping the original recording
 - [x] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list
-- [ ] Click repair of identified clicks only, into a separate copy; all other samples stay identical
+- [x] Click repair of identified clicks only, into a separate copy; all other samples stay identical
 - [x] Library markers with Audacity label import and export
 - [ ] Marker export for Ableton Live (locators / warp markers)
 - [ ] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
@@ -244,6 +259,10 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Suggested track splits from Discogs track durations, with manual adjustment before splitting
 - [x] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3
+- [ ] Loudness: maximize to a peak ceiling, or reach a target LUFS, always in a copy
+  - Measure integrated LUFS and true peak first, and show the gain needed
+  - If the target would clip, show how much and continue only after approval
+  - Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration

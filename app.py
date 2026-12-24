@@ -50,6 +50,7 @@ from audio_recorder.clicks import (
 )
 from audio_recorder.gaps import find_gaps, measure_levels, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
+from audio_recorder.repair import repair_copy, write_preview
 from audio_recorder.splitting import (
     export_command,
     plan_sections,
@@ -950,6 +951,11 @@ def _click_label(click, source):
     }
 
 
+def _repairable(click):
+    """Only repair clicks a person confirmed or that return every turn."""
+    return not click["label"].startswith("auto") or click["label"].endswith("rpm")
+
+
 def _read_recording_markers(recording):
     labels = _recording_labels_path(recording)
     if not labels.is_file() or labels.is_symlink():
@@ -1355,6 +1361,33 @@ def _export_tracks(recording):
         if temporary.exists():
             shutil.rmtree(temporary, ignore_errors=True)
     return folder, len(tracks)
+
+
+def _repair_recording(recording):
+    """Write a repaired copy next to the recording; the recording is only read."""
+    clicks = [click for click in _read_recording_clicks(recording) if _repairable(click)]
+    if not clicks:
+        raise ValueError("No confirmed or repeating clicks to repair")
+    if shutil.disk_usage(recording.parent).free < recording.stat().st_size * 3:
+        raise RuntimeError("Not enough free disk space for a repaired copy")
+    target, suffix = recording.with_stem(f"{recording.stem} (repaired)"), 1
+    while target.exists():
+        suffix += 1
+        target = recording.with_stem(f"{recording.stem} (repaired {suffix})")
+    temporary = target.with_name(f".{target.stem}.tmp{target.suffix}")
+    try:
+        repaired = repair_copy(recording, temporary, clicks)
+        if not repaired:
+            raise ValueError("None of these clicks stand out enough to repair")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    # The waveform is redrawn and the clicks are gone, so only these still apply.
+    for sidecar_path in (_recording_metadata_path, _recording_labels_path):
+        source = sidecar_path(recording)
+        if source.is_file() and not source.is_symlink():
+            shutil.copy2(source, sidecar_path(target))
+    return target, repaired
 
 
 def _stop_capture_process_only():
@@ -2448,6 +2481,57 @@ def api_mark_recording_click():
         return jsonify({"click": click, "clicks": clicks})
 
     return _clicks_request(mark)
+
+
+@app.route("/api/recordings/clicks/confirm", methods=["POST"])
+def api_confirm_recording_click():
+    """Approve an automatically found click for repair."""
+    def confirm(recording, payload):
+        with clicks_lock:
+            clicks = _read_recording_clicks(recording)
+            click = next((c for c in clicks if c["start"] == payload.get("start")), None)
+            if click is None:
+                return jsonify({"error": "Click not found"}), 404
+            click["label"] = click["label"].replace("auto", "confirmed", 1)
+            return jsonify({"clicks": _save_recording_clicks(recording, clicks)})
+
+    return _clicks_request(confirm)
+
+
+@app.route("/api/recordings/clicks/preview")
+def api_preview_click_repair():
+    """Return a few seconds around one click, as they sound after repair."""
+    def preview(recording, args):
+        start = float(args.get("start", ""))
+        click = next((c for c in _read_recording_clicks(recording) if c["start"] == start), None)
+        if click is None:
+            return jsonify({"error": "Click not found"}), 404
+        _, rate, _ = probe_audio(recording)
+        begin = max(0.0, click["start"] - 1)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder, "preview.wav")
+            write_preview(recording, target, rate, begin, click["end"] + 1 - begin, [click])
+            audio = target.read_bytes()
+        response = Response(audio, mimetype="audio/wav")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    return _clicks_request(preview)
+
+
+@app.route("/api/recordings/clicks/repair", methods=["POST"])
+def api_repair_recording():
+    """Create a repaired copy; the original recording is never changed."""
+    def repair(recording, _):
+        if _recording_active():
+            return jsonify({"error": "Stop recording before repairing clicks"}), 409
+        with recording_conversion_lock:
+            target, repaired = _repair_recording(recording)
+        relative_path = target.relative_to(_recordings_root_path()).as_posix()
+        _log(f"Repaired {repaired} clicks → {relative_path}")
+        return jsonify({"path": relative_path, "repaired": repaired})
+
+    return _clicks_request(repair)
 
 
 @app.route("/api/recordings/clicks", methods=["DELETE"])

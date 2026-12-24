@@ -864,3 +864,14 @@
 #meterStatus {
   margin: 0.5rem 0 0;
 }
+
+/* These lines carry warnings and must never be cut off. */
+#loudnessPanel .library-player-time {
+  overflow: visible;
+  white-space: normal;
+}
+
+#loudnessHistory {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}

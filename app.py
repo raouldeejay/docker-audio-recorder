@@ -47,6 +47,7 @@ from audio_recorder.clicks import (
     find_heard_click,
     overlaps,
 )
+from audio_recorder.gain import find_clipping, write_gain_copy
 from audio_recorder.gaps import confirm_start, find_gaps, measure_levels, suggest_tracks
 from audio_recorder.live_meter import LiveMeter
 from audio_recorder.loudness import measure_loudness
@@ -244,6 +245,7 @@ sink_feeder_thread = None
 sink_monitor_stop = threading.Event()
 
 waveform_lock = threading.Lock()
+MAXIMIZED_PEAK = -1.0  # dBTP; leaves room for lossy encoding and converters
 live_waveform = None
 recording_waveform = None
 # Enough for the recording view at any width; keeps polling cheap on long sides.
@@ -863,6 +865,13 @@ def _audio_version(recording):
     return [details.st_size, details.st_mtime_ns]
 
 
+def _save_recording_loudness(recording, measured, version=None):
+    version = version or _audio_version(recording)
+    _write_text_atomically(
+        _recording_loudness_path(recording), json.dumps({**measured, "version": version})
+    )
+
+
 def _read_recording_loudness(recording):
     """Return a saved measurement, or None if there is none for this audio."""
     saved = _recording_loudness_path(recording)
@@ -1058,11 +1067,27 @@ def _read_recording_metadata(recording):
         return {}
 
 
-def _write_recording_metadata(recording, metadata, discogs_context=None):
+def _read_recording_history(recording):
+    """Return the processing steps that led to this file, oldest first."""
+    sidecar = _recording_metadata_path(recording)
+    if not sidecar.is_file() or sidecar.is_symlink():
+        return []
+    try:
+        history = json.loads(sidecar.read_text(encoding="utf-8")).get("history", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    if not isinstance(history, list):
+        return []
+    return [step for step in history if isinstance(step, dict)]
+
+
+def _write_recording_metadata(recording, metadata, discogs_context=None, history=None):
     sidecar = _recording_metadata_path(recording)
     metadata = dict(metadata)
     if discogs_context is not None:
         metadata["discogs"] = discogs_context
+    if history:
+        metadata["history"] = history
     if not metadata:
         return
     temporary = sidecar.with_name(f".{sidecar.name}.tmp")
@@ -1274,6 +1299,7 @@ def _export_tracks(recording):
     """Write one file per marker into a new folder; the recording is only read."""
     codec, rate, duration = probe_audio(recording)
     metadata = _read_recording_metadata(recording)
+    history = _read_recording_history(recording)
     tracks = plan_tracks(
         plan_sections(_read_recording_markers(recording), duration), metadata
     )
@@ -1302,6 +1328,7 @@ def _export_tracks(recording):
                     {k: v for k, v in track["metadata"].items() if k != "discogs"}
                 ),
                 _normalize_discogs_context(track["metadata"].get("discogs")),
+                history,
             )
         temporary.chmod(0o755)
         folder, suffix = recording.with_name(recording.stem), 0
@@ -1322,13 +1349,7 @@ def _repair_recording(recording):
     clicks = [click for click in _read_recording_clicks(recording) if _repairable(click)]
     if not clicks:
         raise ValueError("No confirmed or repeating clicks to repair")
-    if shutil.disk_usage(recording.parent).free < recording.stat().st_size * 3:
-        raise RuntimeError("Not enough free disk space for a repaired copy")
-    target, suffix = recording.with_stem(f"{recording.stem} (repaired)"), 1
-    while target.exists():
-        suffix += 1
-        target = recording.with_stem(f"{recording.stem} (repaired {suffix})")
-    temporary = target.with_name(f".{target.stem}.tmp{target.suffix}")
+    target, temporary = _processed_copy_paths(recording, "repaired")
     try:
         repaired = repair_copy(recording, temporary, clicks)
         if not repaired:
@@ -1336,12 +1357,95 @@ def _repair_recording(recording):
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
-    # The waveform is redrawn and the clicks are gone, so only these still apply.
-    for sidecar_path in (_recording_metadata_path, _recording_labels_path):
-        source = sidecar_path(recording)
-        if source.is_file() and not source.is_symlink():
-            shutil.copy2(source, sidecar_path(target))
+    # The clicks are gone, so their list no longer applies.
+    _finish_processed_copy(recording, target, {"action": "repair", "clicks": repaired})
     return target, repaired
+
+
+def _processed_copy_paths(recording, label):
+    """Return a free name next to the recording, and a hidden one to write first."""
+    if shutil.disk_usage(recording.parent).free < recording.stat().st_size * 3:
+        raise RuntimeError("Not enough free disk space for a copy")
+    target, suffix = recording.with_stem(f"{recording.stem} ({label})"), 1
+    while target.exists():
+        suffix += 1
+        target = recording.with_stem(f"{recording.stem} ({label} {suffix})")
+    return target, target.with_name(f".{target.stem}.tmp{target.suffix}")
+
+
+def _finish_processed_copy(recording, target, step):
+    """Keep metadata and markers with a copy, and record how it was made."""
+    labels = _recording_labels_path(recording)
+    if labels.is_file() and not labels.is_symlink():
+        shutil.copy2(labels, _recording_labels_path(target))
+    metadata = _read_recording_metadata(recording)
+    discogs_context = metadata.pop("discogs", None)
+    step = {
+        **step,
+        "source": recording.name,
+        "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    _write_recording_metadata(
+        target, metadata, discogs_context, [*_read_recording_history(recording), step]
+    )
+
+
+class ClippingNotApproved(Exception):
+    """The requested gain clips, and the user has not approved exactly that."""
+
+    def __init__(self, details):
+        super().__init__("This loudness clips")
+        self.details = details
+
+
+def _loudness_copy(recording, target_lufs, approved_samples):
+    """Write a copy at a target loudness, or as loud as possible without clipping.
+
+    Clipping needs approval of the exact number of samples, so an approval can
+    never apply to another target or another version of the recording.
+    """
+    measured = _read_recording_loudness(recording)
+    if measured is None:
+        raise ValueError("Measure the loudness first")
+    if target_lufs is None:
+        gain, label = MAXIMIZED_PEAK - measured["true_peak"], "maximized"
+    else:
+        gain, label = target_lufs - measured["integrated"], f"{target_lufs:g} LUFS"
+    gain = round(gain, 2)
+    if abs(gain) < 0.05:
+        raise ValueError("The recording already has this loudness")
+
+    clipping = None
+    if measured["sample_peak"] + gain > -0.1:  # the saved peak is rounded
+        clipping = find_clipping(recording, gain)
+    if clipping and (approved_samples is True or approved_samples != clipping["samples"]):
+        raise ClippingNotApproved({**clipping, "gain": gain})
+
+    target, temporary = _processed_copy_paths(recording, label)
+    clipped = clipping["samples"] if clipping else 0
+    comment = f"Loudness {gain:+.2f} dB from {recording.name}"
+    if clipped:
+        comment += f"; {clipped} samples clipped"
+    try:
+        write_gain_copy(recording, temporary, gain, comment)
+        result = measure_loudness(temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    _finish_processed_copy(recording, target, {
+        "action": "loudness",
+        "gain_db": gain,
+        "target_lufs": target_lufs,
+        "clipped_samples": clipped,
+        "before": {key: measured[key] for key in ("integrated", "true_peak")},
+        "after": {key: result[key] for key in ("integrated", "true_peak")},
+    })
+    # A gain moves nothing in time, so the click list still applies.
+    clicks = _recording_clicks_path(recording)
+    if clicks.is_file() and not clicks.is_symlink():
+        shutil.copy2(clicks, _recording_clicks_path(target))
+    _save_recording_loudness(target, result)
+    return target, gain, clipped, result
 
 
 def _stop_capture_process_only():
@@ -2395,7 +2499,10 @@ def api_recording_loudness():
     """Return the saved loudness; POST measures it. The audio is only read."""
     def loudness(recording, _):
         if request.method == "GET":
-            return jsonify({"loudness": _read_recording_loudness(recording)})
+            return jsonify({
+                "loudness": _read_recording_loudness(recording),
+                "history": _read_recording_history(recording),
+            })
         if _recording_active():
             return jsonify({"error": "Stop recording before measuring loudness"}), 409
         with waveform_generation_lock:
@@ -2403,12 +2510,38 @@ def api_recording_loudness():
             measured = measure_loudness(recording)
             if not recording.is_file():
                 raise FileNotFoundError("Recording not found")  # renamed meanwhile
-            _write_text_atomically(
-                _recording_loudness_path(recording), json.dumps({**measured, "version": version})
-            )
+            _save_recording_loudness(recording, measured, version)
         return jsonify({"loudness": measured})
 
     return _analysis_request(loudness)
+
+
+@app.route("/api/recordings/loudness/copy", methods=["POST"])
+def api_loudness_copy():
+    """Create a louder or quieter copy. Answers 409 with details if it would clip."""
+    def copy(recording, payload):
+        if _recording_active():
+            return jsonify({"error": "Stop recording before changing loudness"}), 409
+        target_lufs = payload.get("target")
+        if target_lufs is not None and (
+            isinstance(target_lufs, bool) or not isinstance(target_lufs, (int, float))
+            or not -40 <= target_lufs <= 0
+        ):
+            raise ValueError("Target must be between -40 and 0 LUFS")
+        try:
+            with recording_conversion_lock:
+                target, gain, clipped, result = _loudness_copy(
+                    recording, target_lufs, payload.get("approved_samples")
+                )
+        except ClippingNotApproved as e:
+            return jsonify({"error": str(e), "clipping": e.details}), 409
+        relative_path = target.relative_to(_recordings_root_path()).as_posix()
+        _log(f"Loudness copy ({gain:+.2f} dB, {clipped} samples clipped) → {relative_path}")
+        return jsonify({
+            "path": relative_path, "gain": gain, "clipped": clipped, "loudness": result,
+        })
+
+    return _analysis_request(copy)
 
 
 @app.route("/api/recordings/clicks")

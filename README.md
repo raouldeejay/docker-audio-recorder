@@ -172,6 +172,19 @@ what limits the level; on vinyl this is often a single click, which can be
 repaired first. Measuring never changes the audio. The result is saved as
 `<recording>.loudness.json`.
 
+- **Create copy at target** writes `<recording> (-14 LUFS)` next to the original,
+  which is never changed. WAV, AIFF, and FLAC keep their format; MP3 is not
+  supported, because it would have to be re-encoded.
+- **Create loudest clean copy** raises or lowers the level until the highest true
+  peak is at -1 dBTP.
+- If the target would clip, the app first shows how many samples would be cut off,
+  in how many moments, and where the worst one is. It only continues after you
+  approve that exact result.
+- Each copy keeps a **history** in its metadata sidecar and, for loudness, a
+  comment tag in the file: source, gain, loudness before and after, and clipped
+  samples. Repaired copies get a history too. Clipped peaks cannot be restored
+  from the copy, so keep the original.
+
 ### Track export
 
 **Export tracks** writes one file per marker to a new folder named after the
@@ -293,10 +306,10 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Suggested track splits from Discogs track durations, with manual adjustment before splitting
 - [x] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3
-- [ ] Loudness: maximize to a peak ceiling, or reach a target LUFS, always in a copy
+- [x] Loudness: maximize to a peak ceiling, or reach a target LUFS, always in a copy
   - [x] Measure integrated LUFS and true peak, and show the gain needed
-  - If the target would clip, show how much and continue only after approval
-  - Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
+  - [x] If the target would clip, show how much and continue only after approval
+  - [x] Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration

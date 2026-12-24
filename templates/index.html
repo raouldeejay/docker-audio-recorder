@@ -828,7 +828,19 @@
                         <input id="loudnessTarget" type="number" min="-40" max="0" step="0.5" value="-14">
                     </div>
                     <p id="loudnessAdvice" class="library-player-time"></p>
+                    <div class="marker-actions">
+                        <button id="loudnessCopy" type="button">Create copy at target</button>
+                        <button id="loudnessMaximize" type="button">Create loudest clean copy</button>
+                    </div>
+                    <div id="loudnessApproval" role="alert" hidden>
+                        <p id="loudnessClipping" class="library-player-time"></p>
+                        <div class="marker-actions">
+                            <button id="loudnessApprove" type="button">Clip and create copy</button>
+                            <button id="loudnessCancel" type="button">Cancel</button>
+                        </div>
+                    </div>
                 </div>
+                <ol id="loudnessHistory" class="library-player-time" aria-label="Processing history" hidden></ol>
             </details>
         </div>
     </section>

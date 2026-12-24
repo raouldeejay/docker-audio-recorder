@@ -7,12 +7,20 @@ const figures = document.getElementById("loudnessFigures");
 const peakButton = document.getElementById("loudnessPeak");
 const target = document.getElementById("loudnessTarget");
 const advice = document.getElementById("loudnessAdvice");
+const copyButton = document.getElementById("loudnessCopy");
+const maximizeButton = document.getElementById("loudnessMaximize");
+const approval = document.getElementById("loudnessApproval");
+const clippingText = document.getElementById("loudnessClipping");
+const historyList = document.getElementById("loudnessHistory");
 
 let player = null;
 let onError = () => {};
 let onInfo = () => {};
+let onCopied = async () => {};
 let activePath = null;
 let measured = null;
+let history = [];
+let pending = null; // clipping that waits for approval
 let busy = false;
 
 function signed(value) {
@@ -48,12 +56,82 @@ function render() {
   measureButton.disabled = busy;
   measureButton.textContent = measured ? "Measure again" : "Measure loudness";
   result.hidden = !measured;
+  historyList.hidden = !history.length;
+  historyList.replaceChildren(...history.map(step => {
+    const item = document.createElement("li");
+    item.textContent = describeStep(step);
+    return item;
+  }));
   if (!measured) return;
   figures.textContent =
     `${signed(measured.integrated)} LUFS · range ${measured.range.toFixed(1)} LU · ` +
     `true peak ${signed(measured.true_peak)} dBTP`;
   peakButton.textContent = `Go to highest peak (${formatTime(measured.peak_at)})`;
   advice.textContent = describeTarget();
+  const wanted = target.valueAsNumber;
+  copyButton.disabled = busy || !target.checkValidity() || !Number.isFinite(wanted)
+    || Math.abs(wanted - measured.integrated) < 0.05;
+  maximizeButton.disabled = busy || Math.abs(CEILING - measured.true_peak) < 0.05;
+  approval.hidden = busy || !pending;
+  if (pending) clippingText.textContent = describeClipping(pending);
+}
+
+function count(number, unit) {
+  return `${number.toLocaleString("en")} ${unit}${number === 1 ? "" : "s"}`;
+}
+
+function describeClipping({ gain, samples, moments, worst_at }) {
+  return `${signed(gain)} dB cuts off ${count(samples, "sample")} in ` +
+    `${count(moments, "moment")}, the worst at ` +
+    `${formatTime(worst_at)}. This can be heard as distortion. The original is not changed.`;
+}
+
+function describeStep(step) {
+  const date = String(step.date || "").slice(0, 10);
+  if (step.action === "repair") {
+    return `${date}: repaired ${count(step.clicks, "click")}, from ${step.source}`;
+  }
+  if (step.action !== "loudness") return `${date}: ${step.action}, from ${step.source}`;
+  const clipped = step.clipped_samples ? `, ${count(step.clipped_samples, "sample")} clipped` : "";
+  return `${date}: ${signed(step.gain_db)} dB (${signed(step.before.integrated)} to ` +
+    `${signed(step.after.integrated)} LUFS)${clipped}, from ${step.source}`;
+}
+
+// A null target means as loud as possible without clipping.
+async function createCopy(wanted, approvedSamples = null) {
+  const path = activePath;
+  if (busy || !path) return;
+  busy = true;
+  pending = null;
+  render();
+  onInfo("Creating a copy… this can take a few minutes for a full side. The original is not changed.");
+  try {
+    const response = await fetch("/api/recordings/loudness/copy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, target: wanted, approved_samples: approvedSamples }),
+    });
+    const payload = await response.json();
+    if (payload.clipping) {
+      if (activePath === path) pending = { ...payload.clipping, wanted };
+      onInfo("This target clips. Approve it under Loudness, or choose a lower target.");
+      return;
+    }
+    if (!response.ok) throw new Error(payload.error || "Creating the copy failed");
+    await onCopied(); // refreshing the list clears the status line
+    onInfo(`Created ${payload.path} at ${signed(payload.loudness.integrated)} LUFS, ` +
+      `true peak ${signed(payload.loudness.true_peak)} dBTP. The original is not changed.`);
+  } catch (error) {
+    onError(error.message || "Creating the copy failed");
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+function cancelClipping() {
+  pending = null;
+  render();
 }
 
 async function request(path, options) {
@@ -61,7 +139,7 @@ async function request(path, options) {
   const response = await fetch(`/api/recordings/loudness${query}`, options);
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.error || "Loudness measurement failed");
-  return payload.loudness;
+  return payload;
 }
 
 async function measure() {
@@ -71,7 +149,7 @@ async function measure() {
   render();
   onInfo("Measuring loudness… this takes about a minute for a full side.");
   try {
-    const loudness = await request(path, {
+    const { loudness } = await request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
@@ -93,9 +171,10 @@ export function openLoudness(path) {
   activePath = path;
   panel.hidden = false;
   request(path)
-    .then(loudness => {
-      if (activePath !== path || measured) return;
-      measured = loudness;
+    .then(saved => {
+      if (activePath !== path) return;
+      measured ??= saved.loudness;
+      history = saved.history;
       render();
     })
     .catch(error => {
@@ -106,14 +185,22 @@ export function openLoudness(path) {
 export function closeLoudness() {
   activePath = null;
   measured = null;
+  history = [];
+  pending = null;
   panel.hidden = true;
   render();
 }
 
 export function initLoudness(options) {
-  ({ player, onError, onInfo } = options);
+  ({ player, onError, onInfo, onCopied } = options);
   measureButton.addEventListener("click", measure);
-  target.addEventListener("input", render);
+  target.addEventListener("input", cancelClipping);
+  copyButton.addEventListener("click", () => createCopy(target.valueAsNumber));
+  maximizeButton.addEventListener("click", () => createCopy(null));
+  document.getElementById("loudnessApprove").addEventListener("click", () => {
+    createCopy(pending.wanted, pending.samples);
+  });
+  document.getElementById("loudnessCancel").addEventListener("click", cancelClipping);
   peakButton.addEventListener("click", () => {
     player.currentTime = Math.max(0, measured.peak_at - 1);
   });

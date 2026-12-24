@@ -37,6 +37,7 @@ from audio_recorder.live_meter import FLOOR, LiveMeter
 from audio_recorder.loudness import measure_loudness
 from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
+from audio_recorder.gain import find_clipping, write_gain_copy
 from audio_recorder.gaps import HOP, confirm_start, find_gaps, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import plan_sections, plan_tracks
@@ -796,6 +797,8 @@ class LoudnessTests(unittest.TestCase):
             write_tone(path, -90)
             with self.assertRaises(ValueError):
                 measure_loudness(path)
+
+
 class CaptureSafetyTests(unittest.TestCase):
     def _route(self, chunks, current):
         """Run the real router over (process, chunk) pairs and return what it records."""
@@ -851,6 +854,127 @@ class CaptureSafetyTests(unittest.TestCase):
             recorder_app.stop_recording()
 
 
+class LoudnessCopyTests(unittest.TestCase):
+    RATE = 48000
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        patcher = patch.object(recorder_app, "RECORDINGS_ROOT", str(self.root))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = recorder_app.app.test_client()
+
+    def _write(self, name="side.wav", level=0.25, depth=24, spikes=()):
+        """A 4 s tone; spikes are (frame, value) on the left channel."""
+        recorder_type = AiffRecorder if name.endswith("aiff") else WavRecorder
+        full_scale = (1 << (depth - 1)) - 1
+        values = [
+            round(level * full_scale * math.sin(2 * math.pi * 997 * n / self.RATE))
+            for n in range(4 * self.RATE)
+        ]
+        left = list(values)
+        for frame, value in spikes:
+            left[frame] = round(value * full_scale)
+        recorder = recorder_type(str(self.root / name), self.RATE, 2, depth)
+        recorder.write(b"".join(
+            v.to_bytes(depth // 8, "little", signed=True) for pair in zip(left, values) for v in pair
+        ))
+        recorder.close()
+        return self.root / name, left
+
+    def _samples(self, path):
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-f", "s32le", "-c:a", "pcm_s32le", "-"],
+            capture_output=True, check=True,
+        ).stdout
+        return array("i", raw)
+
+    def _post(self, **payload):
+        return self.client.post("/api/recordings/loudness/copy", json=payload)
+
+    def test_gain_is_exact_in_every_lossless_format(self):
+        for name, depth in (("a.wav", 24), ("a.aiff", 24), ("b.wav", 32), ("c.aiff", 16)):
+            with self.subTest(name=name, depth=depth):
+                source, left = self._write(name, depth=depth)
+                target = source.with_stem("copy")
+                write_gain_copy(source, target, 6, "note")
+                copied = self._samples(target)[::2]
+                self.assertEqual(len(copied), len(left))
+                step = 1 << (32 - depth)
+                worst = max(
+                    abs(got / step - value * 10 ** 0.3) for got, value in zip(copied, left)
+                )
+                self.assertLessEqual(worst, 2 if depth == 16 else 1.01)  # dither at 16 bits
+
+    def test_clipping_is_counted_exactly_and_cut_at_full_scale(self):
+        spikes = [(1000, 0.9), (1001, -0.95), (1002, 0.4), (90000, 0.6)]
+        source, _ = self._write(spikes=spikes)
+        self.assertIsNone(find_clipping(source, 0))
+        clipping = find_clipping(source, 6)
+        self.assertEqual((clipping["samples"], clipping["moments"]), (3, 2))
+        self.assertAlmostEqual(clipping["worst_at"], 0.0, delta=0.1)
+
+        target = self.root / "loud.wav"
+        write_gain_copy(source, target, 6, "note")
+        copied = self._samples(target)[::2]
+        self.assertEqual(copied[1000] >> 8, 2 ** 23 - 1)
+        self.assertEqual(copied[1001] >> 8, -2 ** 23)
+        self.assertLess(copied[1002], 2 ** 31 * 0.85)  # untouched by the clipping
+
+    def test_clipping_copy_needs_approval_of_the_exact_count(self):
+        source, _ = self._write(spikes=[(1000, 0.9)])
+        original = source.read_bytes()
+        self.assertEqual(self._post(path="side.wav", target=-6).status_code, 400)  # not measured
+        self.client.post("/api/recordings/loudness", json={"path": "side.wav"})
+
+        refused = self._post(path="side.wav", target=-6)
+        self.assertEqual(refused.status_code, 409)
+        clipping = refused.get_json()["clipping"]
+        self.assertEqual(clipping["samples"], 1)
+        for wrong in (2, "1", True, None):
+            self.assertEqual(
+                self._post(path="side.wav", target=-6, approved_samples=wrong).status_code, 409
+            )
+        self.assertEqual([p.name for p in self.root.glob("*.wav")], ["side.wav"])
+
+        made = self._post(path="side.wav", target=-6, approved_samples=1)
+        self.assertEqual(made.status_code, 200, made.get_json())
+        self.assertEqual(made.get_json()["path"], "side (-6 LUFS).wav")
+        self.assertAlmostEqual(made.get_json()["loudness"]["integrated"], -6, delta=0.15)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_history_follows_copies_of_copies(self):
+        source, _ = self._write("side.aiff")
+        recorder_app._write_recording_metadata(source, {"title": "One"})
+        for name in ("side.aiff", "side (maximized).aiff"):
+            self.client.post("/api/recordings/loudness", json={"path": name})
+            made = self._post(path=name, target=None if name == "side.aiff" else -20)
+            self.assertEqual(made.status_code, 200, made.get_json())
+        first = self.root / "side (maximized).aiff"
+        last = self.root / "side (maximized) (-20 LUFS).aiff"
+        self.assertAlmostEqual(
+            recorder_app._read_recording_loudness(first)["true_peak"], -1, delta=0.11
+        )
+        history = recorder_app._read_recording_history(last)
+        self.assertEqual(
+            [step["source"] for step in history], ["side.aiff", "side (maximized).aiff"]
+        )
+        self.assertGreater(history[0]["gain_db"], 0)
+        self.assertLess(history[1]["gain_db"], 0)
+        self.assertEqual(recorder_app._read_recording_metadata(last), {"title": "One"})
+        tags = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format_tags=comment", str(last)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertIn("dB from side (maximized).aiff", tags)
+
+    def test_invalid_targets_are_refused(self):
+        self._write()
+        for target in ("-14", True, 3, -90):
+            with self.subTest(target=target):
+                self.assertEqual(self._post(path="side.wav", target=target).status_code, 400)
 
 
 class GapTests(unittest.TestCase):

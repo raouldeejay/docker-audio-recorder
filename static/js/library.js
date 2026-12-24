@@ -504,6 +504,7 @@ export function initLibrary() {
     player,
     onError: message => setStatus(message, true),
     onInfo: message => setStatus(message),
+    onCopied: loadRecordings,
   });
   player.addEventListener("play", startPlayback);
   player.addEventListener("pause", finishPlayback);

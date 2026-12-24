@@ -1,0 +1,95 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Flask app that records from ALSA capture devices on a Raspberry Pi, with a live browser monitor and a recording library.
+
+`AGENTS.md` and parts of `README.md` predate the current code. Where they disagree with this file (compose profiles, GitHub build context, "no tests", WAV-only recording, `AUDIO_DEVICE`, the PyAudio settings), trust the code. The `AUDIO_*.md` files are design blueprints, not descriptions of what is implemented.
+
+## Commands
+
+```bash
+docker compose up --build      # build from the local tree and serve on :5000
+docker compose logs -f         # app log (also at GET /api/logs)
+arecord -l                     # list host capture devices
+```
+
+Source is copied into the image, not mounted, so every change (including templates and static files) needs a rebuild. Restarting the container interrupts any recording in progress.
+
+Tests use `unittest` and need Flask and FFmpeg but no audio hardware. The app image has both, and mounting the tree tests local edits without a rebuild:
+
+```bash
+# All tests
+docker run --rm -v "$PWD":/src:ro -w /src docker-audio-recorder python -m unittest tests.test_recording
+
+# One test
+docker run --rm -v "$PWD":/src:ro -w /src docker-audio-recorder \
+  python -m unittest tests.test_recording.PcmRecorderTests.test_flac_recorder_encodes_capture_pcm
+```
+
+Outside Docker, set `RECORDINGS_ROOT` to a writable directory: importing `app` creates it, and the default `/app/recordings/` fails. Without a local `ffmpeg`, the FLAC and MP3 encoder tests error.
+
+There is no linter, JS build step, or CI.
+
+## Architecture
+
+`app.py` holds the Flask routes, the capture engine, and all runtime state as module globals. `audio_recorder/` holds the parts that do not depend on that state: file recorders and filename rules (`recording.py`), ALSA output parsing (`hardware.py`), the Discogs client, and waveform peaks.
+
+### Capture pipeline
+
+ALSA `hw:` devices are exclusive, so one `arecord` process feeds everything. Never start a second one.
+
+```
+arecord → _capture_reader_loop → capture_byte_queue → _audio_router_loop
+                                                        ├─ record_write_queue → _record_writer_loop → recorder → disk
+                                                        ├─ PeakAccumulator (live + recording waveforms)
+                                                        ├─ sink_pcm_queue → PipeWire sink (optional)
+                                                        ├─ one deque per HTTP monitor client
+                                                        └─ VU levels
+```
+
+- The recording path uses unbounded queues and must never drop data. Monitor paths use bounded deques that drop old chunks.
+- The reader thread only drains the pipe. Slow work there causes ALSA overruns, which are audible in recordings.
+- The router thread also feeds the recorder, so keep work in it cheap. Monitor fan-out errors are caught there so they cannot stop recording.
+- The router realigns chunks to whole frames, which matters for packed 24-bit PCM (`S24_3LE`).
+
+### Engine lifecycle
+
+Changing sample rate, bit depth, or input restarts `arecord`. `engine_lock` serializes restarts against recording start, and `init_continuous_audio_engine()` will not restart a running capture during a recording. Go through it or `_ensure_monitor_engine()`, not `_init_engine_unlocked()`.
+
+`RECORD_ONLY_MODE` is a hard-coded debug switch (off) that records WAV with a standalone `arecord` and disables monitoring. Recording functions branch on it.
+
+### Recording formats
+
+WAV and AIFF are written directly in Python (AIFF is byte-swapped to big-endian). FLAC and MP3 pipe the same PCM through FFmpeg. AIFF is the default.
+
+A new format needs changes in `normalize_file_format`, `clean_recording_filename`, a recorder class, `start_recording`, and `RECORDING_MEDIA_TYPES`, plus `CONVERSION_FORMATS` if the Library should convert to it.
+
+### Library and sidecars
+
+The filesystem is the only store; there is no database. Each recording can have two sibling files, which rename and delete must handle together with it:
+
+- `<recording>.json`: user metadata plus optional Discogs release/side context. Written before recording starts and removed if the start fails.
+- `<recording>.waveform.json`: peaks saved when recording stops. Nothing regenerates it for older or converted files.
+
+Resolve client-supplied paths to existing recordings with `_recording_library_path()`, which blocks traversal and symlinks. New names go through `clean_recording_filename()` and `resolve_recording_path()`.
+
+AIFF is converted to WAV for browser playback and kept in a size-limited cache outside the recordings directory.
+
+### Discogs
+
+All requests go through the server so `DISCOGS_TOKEN` never reaches the browser. Without a token, lookups are cached and limited to 20 per minute.
+
+### Frontend
+
+The UI is split between a large inline script in `templates/index.html` (PCM streaming, recording controls, Discogs) and ES modules in `static/js/` (navigation, theme, library, monitor controls, waveform drawing). They communicate through `window.*` functions such as `isMonitorActive`, `switchQuality`, and `suspendMonitorForLibraryPlayback`, so check both sides when renaming.
+
+- The monitor plays `/stream.wav` or `/stream16.wav` through a Web Audio jitter buffer. It uses AudioWorklet, with a ScriptProcessor fallback because AudioWorklet is unavailable over plain HTTP. The worklet code is built with `toString()`, so it must stay self-contained.
+- The AAC streams exist only for legacy clients.
+- Module URLs carry a `?v=` cache-busting string. When changing a module, update it everywhere it appears in `index.html` and `static/js/`.
+- Library playback suspends the live monitor and resumes it afterwards.
+- Shoelace is vendored for its CSS theme tokens only. Use native controls, and do not add its components or any CDN dependency: the UI must work without internet access.
+
+## Host-specific configuration
+
+The PipeWire sink monitor needs `docker-compose.override.yml`, copied from `docker-compose.host.example.yml`. The override is gitignored because socket paths and sink names differ per host.

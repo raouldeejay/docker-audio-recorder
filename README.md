@@ -92,11 +92,13 @@ Open **Markers** under the Library player to add split points at the playhead,
 name them, and drag them on a zoomed waveform. Editing markers never changes
 the audio.
 
-For a side or release recorded with a Discogs reference, **Suggest from
-Discogs** places a named marker per track from the listed track lengths. It
-counts from the first marker, so put that where the music starts. Listed
-lengths are approximate and exclude gaps, so later markers need adjusting.
-Tracks after one without a listed length are not placed.
+**Find tracks** places a marker at each gap between tracks. It compares the
+level with the music around it, so surface noise, rumble, and clicks in the gap
+do not matter. For a side or release recorded with a Discogs reference, it also
+uses the listed names and lengths: a gap near the expected time wins, and a
+listed length is used where there is no clear gap. An existing first marker
+keeps its position. Check the result by ear, since segued tracks have no gap and
+breaks within a track can look like one.
 
 Markers are stored next to the recording as `<recording>.labels.txt`, which is
 a standard Audacity label file. **Export Audacity labels** downloads it for
@@ -215,14 +217,14 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Waveform display of the live input and finished recordings
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [x] Export tracks from markers, keeping the original recording
-- [ ] Click removal into a separate copy, never in place (FFmpeg `adeclick`; needs tuning on real vinyl so it leaves percussion alone)
-- [ ] Click and pop identification, with markers placed at detected clicks
+- [ ] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list
+- [ ] Click repair of identified clicks only, into a separate copy; all other samples stay identical
 - [x] Library markers with Audacity label import and export
 - [ ] Marker export for Ableton Live (locators / warp markers)
 - [ ] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
 - [x] Waveform-assisted manual split-point selection for completed recordings
 - [x] Suggested track splits from Discogs track durations, with manual adjustment before splitting
-- [ ] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
+- [x] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface

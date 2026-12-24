@@ -41,7 +41,8 @@ from audio_recorder.hardware import (
     read_capture_hwcaps,
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
-from audio_recorder.markers import format_labels, normalize_markers, parse_labels, track_offsets
+from audio_recorder.gaps import find_gaps, measure_levels, suggest_tracks
+from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import (
     export_command,
     plan_sections,
@@ -2287,11 +2288,7 @@ def api_recording_waveform_detail():
 def api_recording_markers():
     try:
         recording = _recording_library_path(request.args.get("path"))
-        discogs = _read_recording_metadata(recording).get("discogs", {})
-        return jsonify({
-            "markers": _read_recording_markers(recording),
-            "tracks": track_offsets(discogs.get("tracks", [])),
-        })
+        return jsonify({"markers": _read_recording_markers(recording)})
     except FileNotFoundError as e:
         return jsonify({"error": str(e)}), 404
     except ValueError as e:
@@ -2328,6 +2325,34 @@ def api_save_recording_markers():
         _log(f"Failed to save markers: {e}")
         return jsonify({"error": "Failed to save markers"}), 500
     return jsonify({"markers": markers})
+
+
+@app.route("/api/recordings/tracks/suggest")
+def api_suggest_recording_tracks():
+    """Suggest track starts from gaps and any saved Discogs list. Saves nothing."""
+    try:
+        recording = _recording_library_path(request.args.get("path"))
+        origin = request.args.get("origin")
+        if origin is not None:
+            origin = float(origin)
+            if not 0 <= origin < math.inf:
+                raise ValueError("Invalid first marker position")
+        if _recording_active():
+            return jsonify({"error": "Stop recording before finding tracks"}), 409
+        tracks = _read_recording_metadata(recording).get("discogs", {}).get("tracks", [])
+        with waveform_generation_lock:
+            levels = measure_levels(recording)
+        _, _, duration = probe_audio(recording)
+        music_start, gaps = find_gaps(levels)
+        suggested = suggest_tracks(tracks, music_start, gaps, duration, origin)
+        return jsonify({"tracks": suggested, "listed": len(tracks)})
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except (OSError, RuntimeError) as e:
+        _log(f"Failed to find tracks in {recording}: {e}")
+        return jsonify({"error": "Failed to analyse recording"}), 500
 
 
 @app.route("/api/recordings/tracks", methods=["POST"])

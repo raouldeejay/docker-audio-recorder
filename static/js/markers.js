@@ -23,10 +23,10 @@ let onError = () => {};
 let onInfo = () => {};
 let onExported = () => {};
 let exporting = false;
+let suggesting = false;
 let activePath = null;
 let loaded = false;
 let markers = [];
-let tracks = []; // Discogs track names with start offsets, null when unknown
 let selected = null;
 let dragging = null;
 let zoom = 1;
@@ -119,7 +119,7 @@ function renderList() {
   summary.textContent = `Markers (${markers.length})`;
   addButton.disabled = !loaded;
   importButton.disabled = !loaded;
-  suggestButton.hidden = tracks.filter(track => track.offset !== null).length < 2;
+  suggestButton.disabled = !loaded || suggesting;
   exportLink.hidden = !markers.length;
   exportTracksButton.hidden = !markers.length;
   exportTracksButton.disabled = exporting;
@@ -228,7 +228,6 @@ export function openMarkers(path) {
       if (!response.ok) throw new Error(payload.error || "Failed to load markers");
       if (activePath !== path) return;
       markers = payload.markers;
-      tracks = payload.tracks;
       loaded = true;
       renderList();
       renderMarkers();
@@ -243,7 +242,6 @@ export function closeMarkers() {
   activePath = null;
   loaded = false;
   markers = [];
-  tracks = [];
   selected = null;
   dragging = null;
   viewStart = 0;
@@ -253,26 +251,37 @@ export function closeMarkers() {
   renderList();
 }
 
-/** Lay the Discogs track lengths out from the first marker, or from the beginning. */
-function suggestMarkers() {
-  if (!loaded || !duration()) return;
+/** Let the server find gaps, and names and lengths from Discogs when available. */
+async function suggestMarkers() {
+  const path = activePath;
+  if (suggesting || !loaded || !path) return;
   if (markers.length > 1
       && !window.confirm("Replace the current markers? The first one keeps its position.")) return;
-  const origin = markers.length ? markers[0].start : 0;
-  const hadOrigin = markers.length > 0;
-  markers = tracks
-    .filter(track => track.offset !== null && origin + track.offset < duration())
-    .map(track => ({
-      start: origin + track.offset,
-      end: origin + track.offset,
-      label: track.label,
-    }));
-  selected = null;
-  changed();
-  const placed = `Placed ${markers.length} of ${tracks.length} tracks.`;
-  onInfo(hadOrigin
-    ? `${placed} Check each marker by ear.`
-    : `${placed} Drag the first marker to where the music starts, then suggest again.`);
+  suggesting = true;
+  suggestButton.disabled = true;
+  onInfo("Finding tracks… this can take half a minute for a full side.");
+  try {
+    const query = new URLSearchParams({ path });
+    if (markers.length) query.set("origin", markers[0].start);
+    const response = await fetch(`/api/recordings/tracks/suggest?${query}`);
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "Failed to find tracks");
+    if (activePath !== path) return;
+    markers = payload.tracks.map(({ start, label }) => ({ start, end: start, label }));
+    selected = null;
+    changed();
+    const estimated = payload.tracks.filter(track => track.basis === "length").length;
+    const found = payload.listed
+      ? `Placed ${markers.length} of ${payload.listed} listed tracks.`
+      : `Found ${markers.length} track${markers.length === 1 ? "" : "s"}.`;
+    const guessed = estimated ? ` ${estimated} had no clear gap and use the listed length.` : "";
+    onInfo(`${found}${guessed} Check each marker by ear.`);
+  } catch (error) {
+    onError(error.message || "Failed to find tracks");
+  } finally {
+    suggesting = false;
+    suggestButton.disabled = !loaded;
+  }
 }
 
 async function exportTracks() {

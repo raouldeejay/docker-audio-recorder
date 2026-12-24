@@ -29,7 +29,8 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
-from audio_recorder.markers import format_labels, normalize_markers, parse_labels, track_offsets
+from audio_recorder.gaps import HOP, find_gaps, suggest_tracks
+from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import plan_sections, plan_tracks
 from audio_recorder.waveform import PeakAccumulator, downsample_points
 
@@ -507,23 +508,81 @@ class MarkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Line 2"):
             parse_labels("1\t1\tok\n1 2 spaces\n")
 
-    def test_track_offsets_stop_after_an_unknown_length(self):
-        tracks = [
-            {"title": "One", "duration_seconds": 240},
-            {"title": "Two", "duration_seconds": 185},
-            {"title": "Three", "duration_seconds": None},
-            {"title": "Four", "duration_seconds": 60},
-        ]
-
-        self.assertEqual(
-            [track["offset"] for track in track_offsets(tracks)], [0, 240, 425, None]
-        )
-        self.assertEqual(track_offsets([]), [])
-
     def test_labels_cannot_break_the_line_format(self):
         markers = normalize_markers([{"start": 1, "label": "a\tb\nc"}])
 
         self.assertEqual(format_labels(markers), "1.000000\t1.000000\ta b c\n")
+
+
+class GapTests(unittest.TestCase):
+    @staticmethod
+    def _levels(*sections):
+        """Build levels from (seconds, dB) sections with a little variation."""
+        jitter = random.Random(2)
+        return [
+            level + jitter.uniform(-1.5, 1.5)
+            for seconds, level in sections
+            for _ in range(round(seconds / HOP))
+        ]
+
+    def test_finds_gaps_in_surface_noise_despite_clicks(self):
+        levels = self._levels((4, -55), (100, -20), (3, -52), (120, -22), (5, -55))
+        levels[round(105.5 / HOP)] = -15  # a click inside the gap
+
+        music_start, gaps = find_gaps(levels)
+
+        self.assertAlmostEqual(music_start, 4, delta=0.2)
+        self.assertEqual(len(gaps), 1)
+        self.assertAlmostEqual(gaps[0]["start"], 104, delta=0.2)
+        self.assertAlmostEqual(gaps[0]["end"], 107, delta=0.2)
+
+    def test_quiet_music_is_not_part_of_the_gap(self):
+        levels = self._levels((60, -20), (3, -56), (10, -42), (60, -20))
+
+        _, gaps = find_gaps(levels)
+
+        self.assertAlmostEqual(gaps[0]["end"], 63, delta=0.2)
+
+    def test_steps_over_the_needle_drop(self):
+        levels = self._levels((5, -80), (0.6, -25), (4, -55), (60, -20))
+
+        self.assertAlmostEqual(find_gaps(levels)[0], 9.6, delta=0.3)
+
+    def test_listed_lengths_do_not_accumulate_errors(self):
+        def gap(end, depth=35):
+            return {"start": end - 2, "end": end, "depth": depth}
+
+        tracks = [{"title": name, "duration_seconds": 100} for name in "ABCD"]
+        result = suggest_tracks(tracks, 5.2, [gap(60, 18), gap(111), gap(217)], 400)
+
+        self.assertEqual([t["basis"] for t in result], ["start", "gap", "gap", "length"])
+        self.assertEqual([round(t["start"], 1) for t in result], [5.0, 110.8, 216.8, 316.8])
+
+    def test_obvious_gap_beats_a_wrong_listed_length(self):
+        gap = {"start": 234.0, "end": 236.8, "depth": 41.0}
+        tracks = [{"title": "A", "duration_seconds": 199}, {"title": "B"}]
+        self.assertEqual(suggest_tracks(tracks, 4.4, [gap], 520)[1]["basis"], "gap")
+        weak = {**gap, "depth": 21.0}
+        self.assertEqual(suggest_tracks(tracks, 4.4, [weak], 520)[1]["basis"], "length")
+
+    def test_track_count_allows_a_weaker_gap_when_lengths_are_unknown(self):
+        gaps = [
+            {"start": 280.0, "end": 281.0, "depth": 15.5},
+            {"start": 500.0, "end": 501.0, "depth": 15.2},
+            {"start": 708.0, "end": 710.0, "depth": 36.0},
+        ]
+        tracks = [{"title": name} for name in "ABC"]
+        result = suggest_tracks(tracks, 0, gaps, 1000)
+        self.assertEqual([round(t["start"], 1) for t in result], [0, 280.8, 709.8])
+
+    def test_without_a_track_list_only_clear_gaps_count(self):
+        gaps = [
+            {"start": 60.0, "end": 61.5, "depth": 15.2},
+            {"start": 100.0, "end": 100.5, "depth": 40.0},
+            {"start": 200.0, "end": 202.0, "depth": 30.0},
+        ]
+        result = suggest_tracks([], 0, gaps, 400)
+        self.assertEqual([round(t["start"], 1) for t in result], [0, 201.8])
 
 
 class TrackPlanTests(unittest.TestCase):
@@ -966,25 +1025,39 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.client.delete("/api/recordings", json={"path": "new.wav"})
         self.assertEqual(list(Path(self.root.name).iterdir()), [])
 
-    def test_markers_include_discogs_track_offsets(self):
-        recording = self._write_wav("side.wav")
-        url = "/api/recordings/markers?path=side.wav"
-        self.assertEqual(self.client.get(url).get_json(), {"markers": [], "tracks": []})
-
-        Path(f"{recording}.json").write_text(json.dumps({"discogs": {
-            "release_id": 5,
-            "mode": "side",
-            "side": "A",
+    def test_suggests_tracks_from_audio_and_discogs(self):
+        rate = 8000
+        noise = random.Random(4)
+        path = Path(self.root.name, "side.wav")
+        recorder = WavRecorder(str(path), rate, 1, 16)
+        for seconds, level in ((3, 60), (30, 9000), (2, 60), (30, 9000)):
+            second = b"".join(
+                noise.randint(-level, level).to_bytes(2, "little", signed=True)
+                for _ in range(rate)
+            )
+            recorder.write(second * seconds)
+        recorder.close()
+        Path(f"{path}.json").write_text(json.dumps({"discogs": {
+            "release_id": 5, "mode": "side", "side": "A",
             "tracks": [
-                {"title": "One", "duration": "0:02", "duration_seconds": 2},
-                {"title": "Two", "duration": "", "duration_seconds": None},
+                {"title": "One", "duration_seconds": 28},
+                {"title": "Two", "duration_seconds": None},
             ],
-        }}), encoding="utf-8")
+        }}))
+        url = "/api/recordings/tracks/suggest?path=side.wav"
 
-        self.assertEqual(
-            self.client.get(url).get_json()["tracks"],
-            [{"label": "One", "offset": 0}, {"label": "Two", "offset": 2}],
-        )
+        result = self.client.get(url).get_json()
+
+        self.assertEqual(result["listed"], 2)
+        self.assertEqual([t["label"] for t in result["tracks"]], ["One", "Two"])
+        self.assertEqual([t["basis"] for t in result["tracks"]], ["start", "gap"])
+        self.assertAlmostEqual(result["tracks"][0]["start"], 2.8, delta=0.3)
+        self.assertAlmostEqual(result["tracks"][1]["start"], 34.8, delta=0.3)
+        self.assertFalse(Path(f"{path}.labels.txt").exists())
+        self.assertEqual(self.client.get(f"{url}&origin=nan").status_code, 400)
+        recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
+        recorder_app.is_recording = True
+        self.assertEqual(self.client.get(url).status_code, 409)
 
     def test_imports_labels_and_clears_markers(self):
         recording = self._write_wav("side.wav")

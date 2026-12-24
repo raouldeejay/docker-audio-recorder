@@ -1391,6 +1391,10 @@ function pollStatus() {
                 renderRecordingControl(data.recording);
                 setRecordingTimer(data.recording_elapsed);
             }
+            // Stays visible until the next recording starts.
+            if (data.recording_error && !document.getElementById("flashMsg").textContent) {
+                flash(data.recording_error, "error");
+            }
             if (typeof data.sink_monitor === "boolean") {
                 sinkMonitorOn = data.sink_monitor;
                 updateSinkMonitorUi();

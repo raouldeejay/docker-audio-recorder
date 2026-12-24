@@ -796,6 +796,61 @@ class LoudnessTests(unittest.TestCase):
             write_tone(path, -90)
             with self.assertRaises(ValueError):
                 measure_loudness(path)
+class CaptureSafetyTests(unittest.TestCase):
+    def _route(self, chunks, current):
+        """Run the real router over (process, chunk) pairs and return what it records."""
+        class Done(BaseException):
+            pass
+
+        recorded = MagicMock()
+        source = MagicMock()
+        source.get.side_effect = [*chunks, Done]
+        with patch.object(recorder_app, "capture_byte_queue", source), \
+                patch.object(recorder_app, "arecord_process", current), \
+                patch.object(recorder_app, "record_write_queue", recorded), \
+                patch.object(recorder_app, "is_recording", True), \
+                patch.object(recorder_app, "bitdepth", 16):  # the previous format
+            with self.assertRaises(Done):
+                recorder_app._audio_router_loop()
+        return [call.args[0] for call in recorded.put.call_args_list]
+
+    def test_depth_change_never_splits_frames(self):
+        old, new = SimpleNamespace(frame_bytes=4), SimpleNamespace(frame_bytes=6)
+        pcm = bytes(range(240)) * 6
+        chunks = [(old, b"\xff" * 7), (new, pcm[:100]), (new, pcm[100:1001]), (new, pcm[1001:])]
+        recorded = self._route(chunks, new)
+        self.assertTrue(all(len(chunk) % 6 == 0 for chunk in recorded))
+        self.assertEqual(b"".join(recorded), pcm)
+
+    def test_write_error_stops_the_recording_and_is_reported(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(recorder_app, "RECORDINGS_ROOT", folder), \
+                patch.object(recorder_app, "arecord_process", SimpleNamespace(poll=lambda: None, pid=1)), \
+                patch.object(recorder_app, "samplerate", 48000), \
+                patch.object(recorder_app, "bitdepth", 24):
+            self.assertEqual(recorder_app.start_recording("side.wav", "wav")["status"], "success")
+            queue, recorder = recorder_app.record_write_queue, recorder_app.wav_recorder
+            queue.put(bytes(600))
+            deadline = time.monotonic() + 5
+            while queue.qsize() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            with patch.object(recorder, "write", side_effect=OSError("No space left on device")):
+                queue.put(bytes(600))
+                while recorder_app.wav_recorder is not None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            time.sleep(0.1)
+            status = recorder_app.app.test_client().get("/api/status").get_json()
+            self.assertFalse(status["recording"])
+            self.assertIn("No space left", status["recording_error"])
+            self.assertIsNone(recorder_app.record_write_queue)
+            self.assertGreaterEqual((Path(folder) / "side.wav").stat().st_size, 600)
+            # The next recording starts clean.
+            recorder_app.start_recording("next.wav", "wav")
+            self.assertIsNone(recorder_app.recording_error)
+            recorder_app.stop_recording()
+
+
 
 
 class GapTests(unittest.TestCase):

@@ -67,6 +67,8 @@ arecord_process = None
 wav_recorder = None  # bit-perfect WavRecorder (not FFmpeg — avoids requantization)
 # Disk writes run on a side thread so monitor/network never stalls arecord reads.
 record_write_queue = None
+recording_error = None
+recording_stop_lock = threading.Lock()
 record_writer_thread = None
 record_writer_stop = threading.Event()
 # Serializes capture (re)starts against recording start so a monitor request can
@@ -222,8 +224,6 @@ arecord_stderr_thread = None
 is_recording = False
 recording_started_at = None
 recorder_log = []
-# Leftover PCM bytes when a read is not a multiple of the frame size (e.g. 24-bit).
-pcm_read_leftover = b""
 # ~25 ms chunks: 80 ≈ 2 s. A longer backlog turns a Wi‑Fi stall into seconds of lag.
 MONITOR_QUEUE_MAXLEN = 80
 # Straight `arecord -t wav file` never blocks on a slow consumer. Pipe+Python can —
@@ -283,11 +283,9 @@ def _unregister_monitor_listener(bucket):
 
 
 def _flush_monitor_queues():
-    global pcm_read_leftover
     with monitor_listeners_lock:
         for bucket in monitor_listeners:
             bucket.clear()
-    pcm_read_leftover = b""
     if sink_pcm_queue is not None:
         sink_pcm_queue.clear()
     while True:
@@ -494,8 +492,23 @@ def _record_writer_loop(recorder, q, stop_event):
         try:
             recorder.write(chunk)
         except Exception as e:
-            _log(f"Recorder writer error: {e}")
+            _recording_failed(recorder, e)
             break
+
+
+def _recording_failed(recorder, error):
+    """Stop a recording that can no longer be written, and keep what was saved."""
+    global recording_error
+    recording_error = f"Recording stopped: the file could not be written ({error})"
+    _log(recording_error)
+
+    def stop():
+        with recording_stop_lock:
+            if wav_recorder is recorder:
+                _stop_recording_unlocked()
+
+    # Stopping waits for the writer thread, which is the one calling this.
+    threading.Thread(target=stop, daemon=True).start()
 
 
 def _arecord_stderr_loop(proc):
@@ -532,31 +545,32 @@ def _capture_reader_loop():
         if not chunk:
             time.sleep(0.05)
             continue
-        capture_byte_queue.put(chunk)
+        capture_byte_queue.put((proc, chunk))
 
 
 def _audio_router_loop():
     """Align frames; recording prioritized, monitors best-effort."""
-    global pcm_read_leftover
+    current = None
+    leftover = b""  # bytes of a frame that continues in the next read
 
     while True:
-        depth = bitdepth or 16
-        ch = int(channels or hwcaps.get("channels") or 2)
-        fb = max(1, ch * (depth // 8))
+        proc, chunk = capture_byte_queue.get()
+        if proc is not arecord_process:
+            continue  # read before a restart, so possibly in another format
+        # The frame size comes from the process that captured this chunk: the
+        # globals can already describe the next format.
+        if proc is not current:
+            current = proc
+            leftover = b""
+        fb = proc.frame_bytes
 
-        try:
-            raw = capture_byte_queue.get(timeout=0.2)
-        except queue_module.Empty:
-            continue
+        if leftover:
+            chunk = leftover + chunk
+            leftover = b""
 
-        chunk = raw
-        if pcm_read_leftover:
-            chunk = pcm_read_leftover + chunk
-            pcm_read_leftover = b""
-
-        if fb > 1 and len(chunk) % fb:
+        if len(chunk) % fb:
             keep = len(chunk) % fb
-            pcm_read_leftover = chunk[-keep:]
+            leftover = chunk[-keep:]
             chunk = chunk[:-keep]
 
         if not chunk:
@@ -1351,6 +1365,7 @@ def start_recording(filename, file_format="aiff"):
     """Start PCM file recording from shared arecord (WAV or AIFF)."""
     global wav_recorder, samplerate, channels, is_recording, bitdepth, recording_started_at
     global record_write_queue, record_writer_thread, record_writer_stop, recording_waveform
+    global recording_error
 
     file_format = _normalize_file_format(file_format)
 
@@ -1392,6 +1407,7 @@ def start_recording(filename, file_format="aiff"):
     with waveform_lock:
         recording_waveform = PeakAccumulator(samplerate, bitdepth, channels)
 
+    recording_error = None
     is_recording = True
     live_meter.reset()  # the figures then describe this recording
     recording_started_at = time.time()
@@ -1483,6 +1499,11 @@ def _start_direct_arecord_wav(filename):
 
 
 def stop_recording():
+    with recording_stop_lock:
+        return _stop_recording_unlocked()
+
+
+def _stop_recording_unlocked():
     """Stop WAV recording. RECORD_ONLY_MODE: SIGINT arecord so it finalizes the WAV."""
     global wav_recorder, is_recording, recording_started_at
     global record_write_queue, record_writer_thread, record_writer_stop, recording_waveform
@@ -1650,12 +1671,14 @@ def _init_engine_unlocked(_samplerate=48000, _bitdepth=16):
     ]
 
     _log(f"Stream arecord command: {' '.join(arecord_cmd)}")
-    arecord_process = subprocess.Popen(
+    proc = subprocess.Popen(
         arecord_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
     )
+    proc.frame_bytes = channel_count * (bitdepth // 8)
+    arecord_process = proc
     try:
         fcntl.fcntl(arecord_process.stdout.fileno(), fcntl.F_SETPIPE_SZ, CAPTURE_PIPE_BYTES)
     except Exception as e:
@@ -1765,6 +1788,7 @@ def api_status():
         "recording": _recording_active(),
         "recording_started_at": recording_started_at if _recording_active() else None,
         "recording_elapsed": _recording_elapsed(),
+        "recording_error": recording_error,
         "record_only": RECORD_ONLY_MODE,
         "sink_monitor": bool(
             sink_monitor_enabled

@@ -142,7 +142,28 @@ remove the click from the list and create a new copy, or delete the copy.
 - WAV, AIFF, and FLAC (16, 24, or 32-bit) are supported. MP3 is not, because it
   would have to be re-encoded completely.
 
-### Loudness
+### Live meters
+
+The **Recording** view measures the input continuously, also without playing the
+monitor:
+
+- **dBFS bars**: peak (faded, with a hold line) and RMS over 300 ms (bright). A
+  red outline means the input reached full scale since the last reset.
+- **VU bars**: the same 300 ms average on a VU scale. 0 VU equals a sine wave at
+  -18 dBFS; change the reference under **Meter settings**.
+- **Radar**: short-term loudness (3 s), one turn per minute by default. The
+  bright circle is the target: blue is below, grey within 1 LU, and orange above.
+  The outer ring shows momentary loudness (400 ms).
+- **Figures**: short-term, integrated, loudness range, and highest true peak.
+
+Set the input level by the **highest true peak**: keep it a few dB below 0 dBTP.
+The figures reset when a recording starts, and with **Reset meters**. They keep
+counting after the recording stops, so use **Loudness** in the Library for the
+figures of a finished file. dBu is an
+analogue level, so it only appears after you enter the dBu level at which your
+interface reaches 0 dBFS.
+
+### Library loudness
 
 Open **Loudness** under the Library player and press **Measure loudness** for the
 integrated loudness (LUFS), loudness range, and true peak. Enter a target to see
@@ -260,6 +281,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] FLAC recording (lossless compressed)
 - [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
 - [x] Waveform display of the live input and finished recordings
+- [x] Live loudness radar (EBU R128) with vertical peak, RMS, and VU meters
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [x] Export tracks from markers, keeping the original recording
 - [x] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list

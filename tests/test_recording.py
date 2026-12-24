@@ -6,7 +6,9 @@ import io
 import math
 import os
 import random
+import signal
 import subprocess
+import time
 from unittest.mock import MagicMock, patch
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +33,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.live_meter import FLOOR, LiveMeter
 from audio_recorder.loudness import measure_loudness
 from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
@@ -655,6 +658,123 @@ def write_tone(path, level, seconds=6, spike=None):
     recorder = WavRecorder(str(path), 48000, 2, 16)
     recorder.write(samples.tobytes())
     recorder.close()
+
+
+class LiveMeterTests(unittest.TestCase):
+    RATE = 48000
+
+    def _tone(self, depth, seconds, left=0.1, right=0.05):
+        """Interleaved 1 kHz PCM; the peaks are exact at 48 samples per cycle."""
+        full_scale = 1 << (depth - 1)
+        cycle = bytearray()
+        for n in range(48):
+            for level in (left, right):
+                value = round(level * (full_scale - 1) * math.sin(2 * math.pi * n / 48))
+                if depth == 8:
+                    cycle.append(value + 128)
+                else:
+                    cycle += value.to_bytes(depth // 8, "little", signed=True)
+        return bytes(cycle) * round(seconds * 1000)
+
+    def _measure(self, pcm, depth, until, channels=2):
+        """Run a meter on pcm and return the first snapshot accepted by until()."""
+        source = [(1, self.RATE, depth, channels)]
+        errors = []
+        meter = LiveMeter(lambda: source[0], errors.append)
+        # Hold one viewer open so the test sees every state change.
+        snapshots = meter.watch()
+        next(snapshots)
+        meter.start()
+        deadline = time.monotonic() + 20
+        while not meter._running:
+            time.sleep(0.01)
+        step = len(pcm) // 100
+        step -= step % (channels * depth // 8)
+        for start in range(0, len(pcm), step):
+            meter.push(pcm[start:start + step])
+        try:
+            while time.monotonic() < deadline:
+                state = json.loads(next(snapshots))
+                if until(state):
+                    return state, meter
+            self.fail(f"No matching snapshot: {state} {errors}")
+        finally:
+            source[0] = None
+            snapshots.close()
+
+    def test_every_bit_depth_reads_the_same_levels(self):
+        for depth in (8, 16, 24, 32):
+            with self.subTest(depth=depth):
+                state, _ = self._measure(
+                    self._tone(depth, 1), depth, lambda s: s["rms"][1] > -29.5
+                )
+                tolerance = 0.8 if depth == 8 else 0.1  # 8-bit steps are coarse
+                self.assertAlmostEqual(state["peak"][0], -20, delta=tolerance)
+                self.assertAlmostEqual(state["peak"][1], -26, delta=tolerance)
+                self.assertAlmostEqual(state["rms"][0], -23, delta=tolerance)
+
+    def test_loudness_matches_the_standard_reference_tone(self):
+        # EBU Tech 3341: a stereo 1 kHz sine peaking at -23 dBFS reads -23 LUFS.
+        level = 10 ** (-23 / 20)
+        state, meter = self._measure(
+            self._tone(24, 5, level, level), 24, lambda s: s["points"] >= 9
+        )
+        for name in ("momentary", "short_term", "integrated"):
+            self.assertAlmostEqual(state[name], -23, delta=0.1)
+        self.assertAlmostEqual(state["true_peak"], -23, delta=0.1)
+        self.assertEqual(meter.history()["session"], state["session"])
+
+    def test_silence_and_mono_input(self):
+        state, _ = self._measure(bytes(48000 * 3), 24, lambda s: s["points"] >= 1, channels=1)
+        self.assertEqual(state["peak"], [FLOOR, FLOOR])
+        self.assertIsNone(state["integrated"])
+
+    def test_a_stalled_ffmpeg_is_replaced_and_reported(self):
+        source = [(1, self.RATE, 24, 2)]
+        errors, processes, start = [], [], subprocess.Popen
+
+        def popen(*args, **kwargs):
+            processes.append(start(*args, **kwargs))
+            return processes[-1]
+
+        with patch("audio_recorder.live_meter.STALL_SECONDS", 0.3), \
+                patch("audio_recorder.live_meter.subprocess.Popen", popen):
+            meter = LiveMeter(lambda: source[0], errors.append)
+            meter.start()
+            tone = self._tone(24, 0.1)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and len(processes) < 2:
+                meter.push(tone)
+                if meter.history()["values"] and len(processes) == 1:
+                    processes[0].send_signal(signal.SIGSTOP)
+                time.sleep(0.01)
+            snapshots = meter.watch()
+            state = json.loads(next(snapshots))
+            while time.monotonic() < deadline and not state["incomplete"]:
+                state = json.loads(next(snapshots))
+            snapshots.close()
+            source[0] = None
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(state["incomplete"])
+
+    def test_a_short_clip_stays_visible(self):
+        pcm = self._tone(24, 0.1, 1, 0.1) + self._tone(24, 0.9)
+        state, _ = self._measure(pcm, 24, lambda s: s["rms"][0] > FLOOR and s["peak"][0] < -19)
+        self.assertEqual(state["clipped"], [True, False])
+
+    def test_nothing_is_kept_while_the_meter_is_idle(self):
+        meter = LiveMeter(lambda: None)
+        meter.push(b"\0" * 6)
+        self.assertEqual(len(meter._queue), 0)
+
+    def test_capture_is_measured_only_when_watched_or_recording(self):
+        running = SimpleNamespace(pid=7, poll=lambda: None)
+        with patch.object(recorder_app, "arecord_process", running), \
+                patch.object(recorder_app.live_meter, "_viewers", 0), \
+                patch.object(recorder_app.live_meter, "_last_viewed", -math.inf):
+            self.assertIsNone(recorder_app._meter_source())
+            with patch.object(recorder_app, "is_recording", True):
+                self.assertEqual(recorder_app._meter_source()[0], 7)
 
 
 class LoudnessTests(unittest.TestCase):

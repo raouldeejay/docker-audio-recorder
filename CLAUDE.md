@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Flask app that records from ALSA capture devices on a Raspberry Pi, with a live browser monitor and a recording library.
 
-`AGENTS.md` and parts of `README.md` predate the current code. Where they disagree with this file (compose profiles, GitHub build context, "no tests", WAV-only recording, `AUDIO_DEVICE`, the PyAudio settings), trust the code. The `AUDIO_*.md` files are design blueprints, not descriptions of what is implemented.
+`AGENTS.md` and parts of `README.md` predate the current code. Where they disagree with this file (compose profiles, GitHub build context, "no tests", WAV-only recording, `AUDIO_DEVICE`, the PyAudio settings), trust the code. The `AUDIO_*.md` files are design blueprints (the loudness radar in `AUDIO_LOUDNESS_RADAR.md` was built differently), not descriptions of what is implemented.
 
 ## Commands
 
@@ -45,13 +45,15 @@ arecord → _capture_reader_loop → capture_byte_queue → _audio_router_loop
                                                         ├─ PeakAccumulator (live + recording waveforms)
                                                         ├─ sink_pcm_queue → PipeWire sink (optional)
                                                         ├─ one deque per HTTP monitor client
-                                                        └─ VU levels
+                                                        └─ LiveMeter → FFmpeg → levels, LUFS, true peak
 ```
 
 - The recording path uses unbounded queues and must never drop data. Monitor paths use bounded deques that drop old chunks.
 - The reader thread only drains the pipe. Slow work there causes ALSA overruns, which are audible in recordings.
 - The router thread also feeds the recorder, so keep work in it far below real time (no per-sample Python loops): a backlog there is lost when recording stops. Monitor fan-out errors are caught there so they cannot stop recording.
 - The router realigns chunks to whole frames, which matters for packed 24-bit PCM (`S24_3LE`).
+
+`LiveMeter` (`audio_recorder/live_meter.py`) runs FFmpeg at low priority on its own bounded queue, only while a page is watching or a recording runs, and restarts at the start of a recording so the figures describe that recording. `/api/levels` streams every meter value in one SSE connection; `static/js/meters.js` draws them. Keep level calculations out of the router.
 
 ### Engine lifecycle
 

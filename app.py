@@ -1,5 +1,4 @@
 import os
-import struct
 import subprocess
 import signal
 import datetime
@@ -49,6 +48,7 @@ from audio_recorder.clicks import (
     overlaps,
 )
 from audio_recorder.gaps import confirm_start, find_gaps, measure_levels, suggest_tracks
+from audio_recorder.live_meter import LiveMeter
 from audio_recorder.loudness import measure_loudness
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.repair import repair_copy, write_preview
@@ -243,31 +243,13 @@ sink_monitor_proc = None
 sink_feeder_thread = None
 sink_monitor_stop = threading.Event()
 
-# Low-rate peak meter for UI VU (updated on the router; served via SSE).
-levels_lock = threading.Lock()
 waveform_lock = threading.Lock()
 live_waveform = None
 recording_waveform = None
-levels_state = {
-    "peak_l": 0.0,
-    "peak_r": 0.0,
-    "hold_l": 0.0,
-    "hold_r": 0.0,
-    "peak_db_l": -120.0,
-    "peak_db_r": -120.0,
-    "hold_db_l": -120.0,
-    "hold_db_r": -120.0,
-    "clip_l": False,
-    "clip_r": False,
-}
 # Enough for the recording view at any width; keeps polling cheap on long sides.
 RECORDING_WAVEFORM_MAX_POINTS = 1200
 WAVEFORM_DETAIL_POINTS = 1200
 WAVEFORM_DETAIL_MAX_SECONDS = 60
-LEVELS_HOLD_DECAY = 0.96  # per chunk toward current peak
-LEVELS_CLIP_THRESH = 0.99
-_levels_last_ts = 0.0
-LEVELS_MIN_INTERVAL_S = 0.04  # ≥25 Hz is enough for VU; keep router light
 
 
 def _log(msg):
@@ -608,90 +590,22 @@ def _audio_router_loop():
             for bucket in listeners:
                 bucket.append(chunk)
 
-            _update_levels_from_pcm(chunk, depth, ch)
+            live_meter.push(chunk)
         except Exception as e:
             _log(f"Monitor fan-out error (recording unaffected): {e}")
 
 
-def _lin_to_db(x):
-    if x <= 1e-9:
-        return -120.0
-    return 20.0 * math.log10(x)
+def _meter_source():
+    """Return the capture to measure, or None while nobody needs the meters."""
+    proc = arecord_process
+    if proc is None or proc.poll() is not None:
+        return None
+    if not (is_recording or live_meter.watched()):
+        return None
+    return proc.pid, samplerate, bitdepth, channels
 
 
-def _update_levels_from_pcm(chunk, depth, ch):
-    """Compute per-channel peak (0..1) + decaying hold for VU meters."""
-    global _levels_last_ts
-    if not chunk or ch < 1:
-        return
-    now = time.monotonic()
-    if now - _levels_last_ts < LEVELS_MIN_INTERVAL_S:
-        return
-    _levels_last_ts = now
-
-    depth = int(depth or 16)
-    ch = int(ch)
-    width = max(1, depth // 8)
-    frame = width * ch
-    if frame < 1 or len(chunk) < frame:
-        return
-    full_scale = float(1 << (depth - 1))
-    peaks = [0] * ch
-
-    # Coarse scan — VU only needs approximate peaks.
-    nframes = len(chunk) // frame
-    step = max(1, nframes // 128)
-    for fi in range(0, nframes, step):
-        base = fi * frame
-        for c in range(min(ch, 2)):
-            off = base + c * width
-            if depth == 16:
-                v = struct.unpack_from("<h", chunk, off)[0]
-            elif depth == 24:
-                b0, b1, b2 = chunk[off], chunk[off + 1], chunk[off + 2]
-                v = b0 | (b1 << 8) | (b2 << 16)
-                if v & 0x800000:
-                    v -= 0x1000000
-            elif depth == 32:
-                v = struct.unpack_from("<i", chunk, off)[0]
-            else:
-                v = (chunk[off] - 128) << 8
-            a = -v if v < 0 else v
-            if a > peaks[c]:
-                peaks[c] = a
-
-    pl = min(1.0, peaks[0] / full_scale) if ch >= 1 else 0.0
-    pr = min(1.0, peaks[1] / full_scale) if ch >= 2 else pl
-
-    if not levels_lock.acquire(blocking=False):
-        return
-    try:
-        hl = levels_state["hold_l"]
-        hr = levels_state["hold_r"]
-        if pl >= hl:
-            hl = pl
-        else:
-            hl *= LEVELS_HOLD_DECAY
-            if pl > hl:
-                hl = pl
-        if pr >= hr:
-            hr = pr
-        else:
-            hr *= LEVELS_HOLD_DECAY
-            if pr > hr:
-                hr = pr
-        levels_state["peak_l"] = pl
-        levels_state["peak_r"] = pr
-        levels_state["hold_l"] = hl
-        levels_state["hold_r"] = hr
-        levels_state["peak_db_l"] = round(_lin_to_db(pl), 1)
-        levels_state["peak_db_r"] = round(_lin_to_db(pr), 1)
-        levels_state["hold_db_l"] = round(_lin_to_db(hl), 1)
-        levels_state["hold_db_r"] = round(_lin_to_db(hr), 1)
-        levels_state["clip_l"] = pl >= LEVELS_CLIP_THRESH
-        levels_state["clip_r"] = pr >= LEVELS_CLIP_THRESH
-    finally:
-        levels_lock.release()
+live_meter = LiveMeter(_meter_source, _log)
 
 
 # ------------------------------------------------------------
@@ -1479,6 +1393,7 @@ def start_recording(filename, file_format="aiff"):
         recording_waveform = PeakAccumulator(samplerate, bitdepth, channels)
 
     is_recording = True
+    live_meter.reset()  # the figures then describe this recording
     recording_started_at = time.time()
     alsa_fmt, _ = get_audio_formats(bitdepth)
     label = file_format.upper()
@@ -1765,6 +1680,7 @@ def _init_engine_unlocked(_samplerate=48000, _bitdepth=16):
         audio_router_thread.start()
         _log("Audio router thread started")
 
+    live_meter.start()
     _log("🚀 Audio engine initialized")
 
 
@@ -2825,23 +2741,13 @@ def api_warmup():
 
 @app.route("/api/levels")
 def api_levels():
-    """
-    Low-rate peak/hold meter stream (SSE) for UI VU meters.
-    Not audio — JSON levels derived from capture PCM (~20 Hz).
-    """
+    """Stream peak, RMS, and EBU R128 loudness of the capture as JSON events."""
     # Keep capture alive while the meter page is open.
     if not (RECORD_ONLY_MODE and _recording_active()):
         _ensure_monitor_engine(samplerate or 48000, bitdepth or 24)
 
-    def generate():
-        while True:
-            with levels_lock:
-                payload = dict(levels_state)
-            yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-            time.sleep(0.05)
-
     return Response(
-        generate(),
+        (f"data: {snapshot}\n\n" for snapshot in live_meter.watch()),
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-store",
@@ -2849,6 +2755,18 @@ def api_levels():
             "Connection": "keep-alive",
         },
     )
+
+
+@app.route("/api/levels/history")
+def api_levels_history():
+    """Return the short-term loudness of this session, so a new page has a full radar."""
+    return jsonify(live_meter.history())
+
+
+@app.route("/api/levels/reset", methods=["POST"])
+def api_levels_reset():
+    live_meter.reset()
+    return jsonify({"status": "ok"})
 
 
 @app.route("/api/sink_monitor", methods=["GET", "POST"])

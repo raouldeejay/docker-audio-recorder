@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=markers-1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=meters-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -398,78 +398,6 @@
         #flashMsg.error { color: #b33; }
         #flashMsg.ok { color: #2a6; }
 
-        .vu-section {
-            margin-top: 1.25rem;
-        }
-        .vu-row {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            margin: 6px 0;
-        }
-        .vu-label {
-            width: 1.2rem;
-            font-weight: bold;
-            color: #444;
-        }
-        .vu-track {
-            position: relative;
-            flex: 1;
-            height: 18px;
-            background: #1a1a1a;
-            border-radius: 3px;
-            overflow: hidden;
-        }
-        /* Fixed level zones (digital peak style): green < -18, yellow -18..-6, red > -6 dBFS
-           on a -60..0 display scale → 70% / 90% / 100%. */
-        .vu-colors {
-            position: absolute;
-            inset: 0;
-            background: linear-gradient(
-                90deg,
-                #1b8a2f 0%,
-                #1b8a2f 70%,
-                #d4a017 70%,
-                #d4a017 90%,
-                #d62828 90%,
-                #d62828 100%
-            );
-        }
-        /* Dark mask covers the unlit portion; colors stay fixed in place. */
-        .vu-mask {
-            position: absolute;
-            top: 0;
-            right: 0;
-            bottom: 0;
-            width: 100%;
-            background: #1a1a1a;
-            transition: width 40ms linear;
-            pointer-events: none;
-        }
-        .vu-hold {
-            position: absolute;
-            top: 0;
-            bottom: 0;
-            width: 2px;
-            background: #f5f5f5;
-            opacity: 0.95;
-            left: 0%;
-            transition: left 40ms linear;
-            z-index: 2;
-            pointer-events: none;
-        }
-        .vu-track.clip {
-            box-shadow: inset 0 0 0 2px #ff2a2a;
-        }
-        .vu-db {
-            width: 4.5rem;
-            flex-shrink: 0;
-            text-align: right;
-            font-variant-numeric: tabular-nums;
-            font-size: 13px;
-            color: #555;
-        }
-
         .hostname {
             word-break: break-word;
             color: var(--sl-color-neutral-600);
@@ -509,11 +437,6 @@
             #audioPlayer {
                 min-height: 56px;
                 height: 56px;
-            }
-
-            .vu-db {
-                width: 3.6rem;
-                font-size: 12px;
             }
         }
     </style>
@@ -573,26 +496,54 @@
     <section class="app-view is-active" data-view="dashboard">
     <div class="section">
         <span id="recordingStatus" class="sr-only" role="status" aria-live="polite">Idle</span>
-        <div class="vu-section">
-            <div class="vu-row">
-                <span class="vu-label">L</span>
-                <div class="vu-track" id="vuTrackL">
-                    <div class="vu-colors"></div>
-                    <div class="vu-mask" id="vuMaskL"></div>
-                    <div class="vu-hold" id="vuHoldL"></div>
-                </div>
-                <span class="vu-db" id="vuDbL">−∞</span>
+        <div class="meters">
+            <div class="meter-group" id="levelMeter">
+                <span class="meter-title">dBFS</span>
+                <div class="meter-body"></div>
             </div>
-            <div class="vu-row">
-                <span class="vu-label">R</span>
-                <div class="vu-track" id="vuTrackR">
-                    <div class="vu-colors"></div>
-                    <div class="vu-mask" id="vuMaskR"></div>
-                    <div class="vu-hold" id="vuHoldR"></div>
-                </div>
-                <span class="vu-db" id="vuDbR">−∞</span>
+            <div class="meter-group" id="vuMeter">
+                <span class="meter-title">VU</span>
+                <div class="meter-body"></div>
             </div>
+            <canvas id="loudnessRadar" class="loudness-radar" role="img"
+                    aria-label="Loudness radar: short-term loudness over time, with momentary loudness around the edge"></canvas>
         </div>
+        <dl class="meter-figures">
+            <div><dt>Short-term</dt><dd id="meterShortTerm">−∞</dd></div>
+            <div><dt>Integrated</dt><dd id="meterIntegrated">−∞</dd></div>
+            <div><dt>Range</dt><dd id="meterRange">0.0 LU</dd></div>
+            <div><dt>Highest true peak</dt><dd id="meterTruePeak">−∞</dd></div>
+            <div id="meterDbuFigure" hidden><dt>Level</dt><dd id="meterDbu">−∞</dd></div>
+        </dl>
+        <p id="meterStatus" class="filename-template-preview"></p>
+        <details class="marker-panel">
+            <summary>Meter settings</summary>
+            <div class="meter-settings">
+                <label>Target (LUFS)
+                    <input id="meterTarget" type="number" min="-40" max="-5" step="0.5">
+                </label>
+                <label>One radar turn
+                    <select id="meterTurn">
+                        <option value="60">1 minute</option>
+                        <option value="120">2 minutes</option>
+                        <option value="300">5 minutes</option>
+                        <option value="600">10 minutes</option>
+                        <option value="1800">30 minutes</option>
+                    </select>
+                </label>
+                <label>0 VU equals (dBFS)
+                    <input id="meterVuReference" type="number" min="-30" max="0" step="1">
+                </label>
+                <label>0 dBFS equals (dBu, optional)
+                    <input id="meterDbuFullScale" type="number" min="0" max="30" step="0.1">
+                </label>
+                <button id="meterReset" type="button">Reset meters</button>
+            </div>
+            <p class="filename-template-preview">
+                Bright bars show RMS, faded bars show peak. dBu needs the input level at which your
+                interface reaches full scale, from its manual.
+            </p>
+        </details>
     </div>
     <!-- RECORDING CONTROLS -->
     <div class="section">
@@ -2347,49 +2298,6 @@ function updateStreamStatus(isActive, quality) {
     }
 }
 
-function dbToPct(db) {
-    // Map -60..0 dBFS to 0..100%
-    if (db <= -60) return 0;
-    if (db >= 0) return 100;
-    return ((db + 60) / 60) * 100;
-}
-
-function formatDb(db) {
-    if (db <= -120) return "−∞";
-    return (db > -0.05 ? "0.0" : db.toFixed(1)) + " dB";
-}
-
-function applyVu(side, peak, hold, peakDb, holdDb, clip) {
-    const mask = document.getElementById("vuMask" + side);
-    const holdEl = document.getElementById("vuHold" + side);
-    const track = document.getElementById("vuTrack" + side);
-    const dbEl = document.getElementById("vuDb" + side);
-    if (!mask) return;
-    const lit = dbToPct(peakDb);
-    mask.style.width = (100 - lit) + "%";
-    holdEl.style.left = Math.min(99.5, dbToPct(holdDb)) + "%";
-    track.classList.toggle("clip", !!clip);
-    dbEl.textContent = formatDb(holdDb);
-}
-
-function startLevelsMeter() {
-    if (window._levelsES) {
-        try { window._levelsES.close(); } catch (e) {}
-    }
-    const es = new EventSource("/api/levels");
-    window._levelsES = es;
-    es.onmessage = (ev) => {
-        try {
-            const d = JSON.parse(ev.data);
-            applyVu("L", d.peak_l, d.hold_l, d.peak_db_l, d.hold_db_l, d.clip_l);
-            applyVu("R", d.peak_r, d.hold_r, d.peak_db_r, d.hold_db_r, d.clip_r);
-        } catch (e) {}
-    };
-    es.onerror = () => {
-        // Browser will reconnect; keep last reading.
-    };
-}
-
 function initFilenameTemplateSettings() {
     const inputs = [
         "filenameTemplateRelease",
@@ -2453,7 +2361,6 @@ window.onload = function() {
     initDiscogsImport();
     pollStatus();
     setInterval(pollStatus, 1000);
-    startLevelsMeter();
 
     // Audio player event listeners for stream status
     const player = document.getElementById("audioPlayer");

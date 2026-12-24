@@ -711,3 +711,156 @@
     grid-column: 1 / -1;
   }
 }
+
+.meters {
+  display: flex;
+  gap: 0.75rem;
+  align-items: stretch;
+  justify-content: center;
+  margin-top: 1.25rem;
+}
+
+.meter-group {
+  display: flex;
+  flex-direction: column;
+  min-height: 13rem;
+}
+
+.meter-title,
+.meter-channel__name {
+  color: var(--sl-color-neutral-600);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.meter-body {
+  display: flex;
+  flex: 1;
+  gap: 0.2rem;
+}
+
+.meter-channel {
+  display: flex;
+  flex-direction: column;
+}
+
+.meter-track {
+  position: relative;
+  flex: 1;
+  width: 0.9rem;
+  margin: 0.4rem 0 0.25rem;
+  overflow: hidden;
+  background: #1a1a1a;
+  border-radius: 3px;
+  outline: 1px solid var(--sl-color-neutral-300);
+}
+
+.meter-track.clip {
+  box-shadow: 0 0 0 2px #ff2a2a;
+}
+
+/* Zones stay in place; the script clips the fill. -18 and -6 dBFS on a -60..0 scale. */
+.meter-fill {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(100% 0 0 0);
+  background: linear-gradient(0deg, #1b8a2f 70%, #d4a017 70% 90%, #d62828 90%);
+}
+
+.meter-fill--peak {
+  opacity: 0.45;
+}
+
+/* Red above 0 VU. */
+#vuMeter .meter-fill {
+  background: linear-gradient(0deg, #1b8a2f 70.8%, #d62828 70.8%);
+}
+
+#vuMeter .meter-fill--peak,
+#vuMeter .meter-hold {
+  display: none;
+}
+
+.meter-hold {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  background: #f5f5f5;
+}
+
+.meter-scale {
+  position: relative;
+  width: 1.5rem;
+  margin: 0.4rem 0 1.35rem;
+  color: var(--sl-color-neutral-600);
+  font-size: 0.65rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.meter-scale span {
+  position: absolute;
+  right: 0;
+  left: 0;
+  line-height: 1;
+  text-align: center;
+  transform: translateY(50%);
+}
+
+.loudness-radar {
+  flex: 0 1 18rem;
+  align-self: center;
+  min-width: 0;
+  max-width: 18rem;
+  aspect-ratio: 1;
+  border: 1px solid var(--sl-color-neutral-300);
+  border-radius: 50%;
+}
+
+.meter-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+  gap: 0.5rem;
+  margin: 0.75rem 0 0;
+}
+
+.meter-figures dt {
+  color: var(--sl-color-neutral-600);
+  font-size: 0.75rem;
+}
+
+.meter-figures dd {
+  margin: 0;
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.meter-settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.5rem;
+  align-items: end;
+  margin-top: 0.5rem;
+}
+
+.meter-settings label {
+  font-size: 0.8rem;
+}
+
+.meter-settings input,
+.meter-settings select {
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.4rem 0.6rem;
+  color: inherit;
+  background: var(--sl-color-neutral-0);
+  border: 1px solid var(--sl-color-neutral-300);
+  border-radius: var(--sl-border-radius-medium);
+  font-size: 1rem;
+}
+
+#meterStatus {
+  margin: 0.5rem 0 0;
+}

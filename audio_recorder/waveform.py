@@ -1,6 +1,7 @@
 """Regenerable, sample-positioned waveform peak caches."""
 
-import struct
+import sys
+from array import array
 
 
 class PeakAccumulator:
@@ -19,18 +20,29 @@ class PeakAccumulator:
         self.total_frames = 0
 
     def add(self, pcm):
+        # Runs on the capture router thread, so it must stay far faster than real
+        # time: min()/max() over whole slices, never a Python loop per sample.
         width = self.bitdepth // 8
-        frame_size = width * self.channels
         if not pcm or width not in (1, 2, 3, 4):
             return
-        for offset in range(0, len(pcm) - frame_size + 1, frame_size):
+        frames = len(pcm) // (width * self.channels)
+        samples, offset, full_scale = _signed_samples(
+            pcm[:frames * width * self.channels], width
+        )
+        position = 0
+        while position < frames:
+            count = min(frames - position, self.frames_per_peak - self._frames)
+            start = position * self.channels
+            stop = start + count * self.channels
             for channel in range(self.channels):
-                value = _read_sample(pcm, offset + channel * width, self.bitdepth)
-                normalized = max(-1.0, min(1.0, value / float(1 << (self.bitdepth - 1))))
-                self._mins[channel] = min(self._mins[channel], normalized)
-                self._maxs[channel] = max(self._maxs[channel], normalized)
-            self._frames += 1
-            self.total_frames += 1
+                values = samples[start + channel:stop:self.channels]
+                low = (min(values) - offset) / full_scale
+                high = (max(values) - offset) / full_scale
+                self._mins[channel] = min(self._mins[channel], low)
+                self._maxs[channel] = max(self._maxs[channel], high)
+            position += count
+            self._frames += count
+            self.total_frames += count
             if self._frames == self.frames_per_peak:
                 self._append_point()
 
@@ -45,7 +57,7 @@ class PeakAccumulator:
             "channels": self.channels,
             "frames_per_peak": self.frames_per_peak,
             "total_frames": self.total_frames,
-            "points": self.points,
+            "points": list(self.points),
         }
 
     def _append_point(self):
@@ -60,12 +72,33 @@ class PeakAccumulator:
         self._maxs = [-1.0] * self.channels
 
 
-def _read_sample(pcm, offset, bitdepth):
-    if bitdepth == 8:
-        return (pcm[offset] - 128) << 8
-    if bitdepth == 16:
-        return struct.unpack_from("<h", pcm, offset)[0]
-    if bitdepth == 24:
-        value = pcm[offset] | (pcm[offset + 1] << 8) | (pcm[offset + 2] << 16)
-        return value - 0x1000000 if value & 0x800000 else value
-    return struct.unpack_from("<i", pcm, offset)[0]
+def _signed_samples(pcm, width):
+    """Return (samples, zero offset, full scale) for little-endian PCM."""
+    if width == 1:
+        return pcm, 128, 128.0
+    if width == 3:
+        # Place each 24-bit sample in the top bytes of a 32-bit one.
+        padded = bytearray(len(pcm) // 3 * 4)
+        padded[1::4] = pcm[0::3]
+        padded[2::4] = pcm[1::3]
+        padded[3::4] = pcm[2::3]
+        pcm, width = padded, 4
+    samples = array("h" if width == 2 else "i")
+    samples.frombytes(pcm)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return samples, 0, float(1 << (width * 8 - 1))
+
+
+def downsample_points(points, max_points):
+    """Merge neighbouring peaks so at most max_points remain."""
+    step = -(-len(points) // max_points)
+    if step <= 1:
+        return points, 1
+    merged = []
+    for start in range(0, len(points), step):
+        columns = zip(*points[start:start + step])
+        merged.append([
+            (max if index % 2 else min)(column) for index, column in enumerate(columns)
+        ])
+    return merged, step

@@ -66,11 +66,13 @@
   min-height: 12rem;
 }
 
-.recording-metadata {
+.recording-metadata,
+.discogs-matches {
   margin-top: 0.75rem;
 }
 
-.recording-metadata summary {
+.recording-metadata summary,
+.discogs-matches summary {
   cursor: pointer;
   color: var(--sl-color-neutral-600);
   font-size: 0.85rem;

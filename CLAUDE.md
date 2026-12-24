@@ -50,7 +50,7 @@ arecord → _capture_reader_loop → capture_byte_queue → _audio_router_loop
 
 - The recording path uses unbounded queues and must never drop data. Monitor paths use bounded deques that drop old chunks.
 - The reader thread only drains the pipe. Slow work there causes ALSA overruns, which are audible in recordings.
-- The router thread also feeds the recorder, so keep work in it cheap. Monitor fan-out errors are caught there so they cannot stop recording.
+- The router thread also feeds the recorder, so keep work in it far below real time (no per-sample Python loops): a backlog there is lost when recording stops. Monitor fan-out errors are caught there so they cannot stop recording.
 - The router realigns chunks to whole frames, which matters for packed 24-bit PCM (`S24_3LE`).
 
 ### Engine lifecycle
@@ -84,8 +84,9 @@ All requests go through the server so `DISCOGS_TOKEN` never reaches the browser.
 
 The UI is split between a large inline script in `templates/index.html` (PCM streaming, recording controls, Discogs) and ES modules in `static/js/` (navigation, theme, library, monitor controls, waveform drawing). They communicate through `window.*` functions such as `isMonitorActive`, `switchQuality`, and `suspendMonitorForLibraryPlayback`, so check both sides when renaming.
 
-- The monitor plays `/stream.wav` or `/stream16.wav` through a Web Audio jitter buffer. It uses AudioWorklet, with a ScriptProcessor fallback because AudioWorklet is unavailable over plain HTTP. The worklet code is built with `toString()`, so it must stay self-contained.
-- The AAC streams exist only for legacy clients.
+- The "Studio" monitor plays `/stream.wav` through a Web Audio jitter buffer. It uses AudioWorklet, with a ScriptProcessor fallback because AudioWorklet is unavailable over plain HTTP. The worklet code is built with `toString()`, so it must stay self-contained.
+- The "Low bandwidth" monitor plays `/low_stream.aac` in a plain `<audio>` element, which iOS needs for background audio. The UI does not use `/stream16.wav`.
+- The recording timer and waveform come from the frames written to the file (`recording_elapsed`, `/api/waveform/recording`). `/api/waveform/live` is the rolling monitor view and includes audio from before the recording.
 - Module URLs carry a `?v=` cache-busting string. When changing a module, update it everywhere it appears in `index.html` and `static/js/`.
 - Library playback suspends the live monitor and resumes it afterwards.
 - Shoelace is vendored for its CSS theme tokens only. Use native controls, and do not add its components or any CDN dependency: the UI must work without internet access.

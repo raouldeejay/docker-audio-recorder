@@ -41,7 +41,7 @@ from audio_recorder.hardware import (
     read_capture_hwcaps,
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
-from audio_recorder.waveform import PeakAccumulator
+from audio_recorder.waveform import PeakAccumulator, downsample_points
 
 app = Flask(__name__)
 
@@ -241,6 +241,8 @@ levels_state = {
     "clip_l": False,
     "clip_r": False,
 }
+# Enough for the recording view at any width; keeps polling cheap on long sides.
+RECORDING_WAVEFORM_MAX_POINTS = 1200
 LEVELS_HOLD_DECAY = 0.96  # per chunk toward current peak
 LEVELS_CLIP_THRESH = 0.99
 _levels_last_ts = 0.0
@@ -557,16 +559,20 @@ def _audio_router_loop():
         if not chunk:
             continue
 
-        if is_recording and record_write_queue is not None:
+        recorded = False
+        write_queue = record_write_queue
+        if is_recording and write_queue is not None:
             try:
-                record_write_queue.put(chunk)
+                write_queue.put(chunk)
+                recorded = True
             except Exception as e:
                 _log(f"Recorder queue error: {e}")
 
         with waveform_lock:
             if live_waveform is not None:
                 live_waveform.add(chunk)
-            if recording_waveform is not None:
+            # Only what reaches the file, so waveform and timer match the recording.
+            if recorded and recording_waveform is not None:
                 recording_waveform.add(chunk)
 
         # Monitor work is best-effort: nothing here may ever stop the router (and
@@ -764,6 +770,17 @@ def _recording_active():
             and direct_record_process.poll() is None
         )
     return bool(is_recording and wav_recorder is not None)
+
+
+def _recording_elapsed():
+    """Seconds of audio captured into the active recording."""
+    if not _recording_active():
+        return None
+    with waveform_lock:
+        if recording_waveform is not None:
+            return recording_waveform.total_frames / recording_waveform.sample_rate
+    # RECORD_ONLY_MODE bypasses the router, so only wall time is available.
+    return max(0.0, time.time() - recording_started_at) if recording_started_at else None
 
 
 RECORDING_MEDIA_TYPES = {
@@ -1643,6 +1660,7 @@ def api_status():
     return jsonify({
         "recording": _recording_active(),
         "recording_started_at": recording_started_at if _recording_active() else None,
+        "recording_elapsed": _recording_elapsed(),
         "record_only": RECORD_ONLY_MODE,
         "sink_monitor": bool(
             sink_monitor_enabled
@@ -2123,6 +2141,20 @@ def api_live_waveform():
     return jsonify(payload or {"version": 1, "points": [], "channels": 0})
 
 
+@app.route("/api/waveform/recording")
+def api_active_recording_waveform():
+    """Peaks of the active recording only, from its first captured frame."""
+    with waveform_lock:
+        payload = recording_waveform.payload() if recording_waveform is not None else None
+    if payload is None:
+        return jsonify({"version": 1, "points": [], "channels": 0})
+    payload["points"], step = downsample_points(
+        payload["points"], RECORDING_WAVEFORM_MAX_POINTS
+    )
+    payload["frames_per_peak"] *= step
+    return jsonify(payload)
+
+
 @app.route("/api/recordings/waveform")
 def api_recording_waveform():
     try:
@@ -2205,6 +2237,7 @@ def _api_start():
         "status": status,
         "filename": filename,
         "recording_started_at": recording_started_at if status == "recording" else None,
+        "recording_elapsed": _recording_elapsed(),
         **result,
     }), code
 

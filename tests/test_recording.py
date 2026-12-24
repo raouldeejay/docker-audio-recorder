@@ -27,6 +27,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.waveform import PeakAccumulator, downsample_points
 
 
 class RecordingFilenameTests(unittest.TestCase):
@@ -424,6 +425,33 @@ class PcmRecorderTests(unittest.TestCase):
             self.assertTrue(path.read_bytes().startswith((b"ID3", b"\xff")))
 
 
+class WaveformTests(unittest.TestCase):
+    def test_peaks_match_samples_at_every_bit_depth(self):
+        for depth in (8, 16, 24, 32):
+            with self.subTest(depth=depth):
+                half = 1 << (depth - 2)
+                values = [half, 0, -half, half // 2] * 5  # left: +-0.5, right: 0..0.25
+                width = depth // 8
+                pcm = b"".join(
+                    bytes([value + 128]) if depth == 8
+                    else value.to_bytes(width, "little", signed=True)
+                    for value in values
+                )
+                peaks = PeakAccumulator(80, depth, 2)  # 4 frames per peak
+                peaks.add(pcm[:6 * width])
+                peaks.add(pcm[6 * width:])
+                peaks.finish()
+
+                self.assertEqual(peaks.total_frames, 10)
+                self.assertEqual(peaks.points, [[-0.5, 0.5, 0.0, 0.25]] * 3)
+
+    def test_downsampling_keeps_extremes(self):
+        points, step = downsample_points([[-0.1, 0.2], [-0.9, 0.1], [0.0, 0.8]], 2)
+
+        self.assertEqual(step, 2)
+        self.assertEqual(points, [[-0.9, 0.2], [0.0, 0.8]])
+
+
 class HardwareParsingTests(unittest.TestCase):
     def test_parses_capture_cards_and_input_selector(self):
         cards = parse_capture_cards(
@@ -779,6 +807,22 @@ class RecordingLibraryApiTests(unittest.TestCase):
                 "Artist - An Album (CAT 42, 2026)",
             ).is_dir()
         )
+
+    def test_recording_waveform_and_timer_use_recorded_audio_only(self):
+        recorder_app.wav_recorder = SimpleNamespace(path="recording.aiff")
+        recorder_app.is_recording = True
+        live = PeakAccumulator(48000, 16, 2)
+        live.add(b"\xff\x7f" * 2 * 48000)
+        recorded = PeakAccumulator(48000, 16, 2)
+        recorded.add(b"\x00\x20" * 2 * 24000)
+        with patch.object(recorder_app, "live_waveform", live), patch.object(
+            recorder_app, "recording_waveform", recorded
+        ):
+            status = self.client.get("/api/status").get_json()
+            waveform = self.client.get("/api/waveform/recording").get_json()
+
+        self.assertEqual(status["recording_elapsed"], 0.5)
+        self.assertEqual(waveform["points"], [[0.25, 0.25, 0.25, 0.25]] * 10)
 
     def test_status_reports_recording_start_timestamp(self):
         recorder_app.wav_recorder = SimpleNamespace(path="recording.aiff")

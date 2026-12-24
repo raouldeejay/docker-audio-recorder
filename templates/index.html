@@ -633,7 +633,10 @@
                            aria-label="Search Discogs releases">
                     <button id="discogsSearch" type="button">Search</button>
                 </div>
-                <div id="discogsResults" class="discogs-results" hidden aria-label="Discogs release results"></div>
+                <details id="discogsMatches" class="discogs-matches" hidden>
+                    <summary id="discogsMatchesSummary">Matching releases</summary>
+                    <div id="discogsResults" class="discogs-results" aria-label="Discogs release results"></div>
+                </details>
                 <div id="discogsRecordingType" class="recording-pills" hidden
                      role="group" aria-label="Recording metadata selection">
                     <button type="button" data-recording-mode="release">Release</button>
@@ -847,7 +850,7 @@ let sinkMonitorOn = false;
 let pcmPlayer = null; // Web Audio lossless PCM (Safari/iOS cannot play live WAV)
 let recordingActive = false;
 let recordingActionPending = false;
-let recordingStartedAt = null;
+let recordingClockStart = null; // performance.now() at the first recorded sample
 let recordingElapsedTimer = null;
 let filenameEdited = false;
 let generatedFilename = "";
@@ -1296,9 +1299,11 @@ function renderRecordingControl(recording, pending = false) {
 
 function renderRecordingWaveform(recording) {
     const canvas = document.getElementById("recordingWaveform");
+    const starting = recording && canvas.hidden;
     canvas.hidden = !recording;
     if (!recording || !window.drawWaveform) return;
-    fetch("/api/waveform/live", { cache: "no-store" })
+    if (starting) window.drawWaveform(canvas, null); // clear the previous recording
+    fetch("/api/waveform/recording", { cache: "no-store" })
         .then(response => response.ok ? response.json() : null)
         .then(waveform => waveform && window.drawWaveform(canvas, waveform))
         .catch(() => {});
@@ -1338,23 +1343,27 @@ function formatElapsed(seconds) {
     return `${hours}:${minutes}:${remaining}`;
 }
 
-function setRecordingTimer(startedAt) {
-    recordingStartedAt = Number(startedAt) || null;
+/** Follow the seconds of audio the server captured, independent of either clock. */
+function setRecordingTimer(elapsedSeconds) {
     const elapsed = document.getElementById("recordingElapsed");
-    if (recordingElapsedTimer) {
+    if (!recordingActive || !Number.isFinite(elapsedSeconds)) {
         clearInterval(recordingElapsedTimer);
         recordingElapsedTimer = null;
-    }
-    if (!recordingActive || !recordingStartedAt) {
+        recordingClockStart = null;
         elapsed.hidden = true;
         return;
     }
+    const clockStart = performance.now() - elapsedSeconds * 1000;
+    // Ignore small network jitter so the display never flickers back a second.
+    if (recordingClockStart !== null && Math.abs(clockStart - recordingClockStart) < 300) return;
+    recordingClockStart = clockStart;
+    clearInterval(recordingElapsedTimer);
     const render = () => {
-        elapsed.textContent = formatElapsed(Date.now() / 1000 - recordingStartedAt);
+        elapsed.textContent = formatElapsed((performance.now() - recordingClockStart) / 1000);
     };
     elapsed.hidden = false;
     render();
-    recordingElapsedTimer = setInterval(render, 1000);
+    recordingElapsedTimer = setInterval(render, 250);
 }
 
 function pollStatus() {
@@ -1365,7 +1374,7 @@ function pollStatus() {
         .then(data => {
             if (!recordingActionPending) {
                 renderRecordingControl(data.recording);
-                setRecordingTimer(data.recording_started_at);
+                setRecordingTimer(data.recording_elapsed);
             }
             if (typeof data.sink_monitor === "boolean") {
                 sinkMonitorOn = data.sink_monitor;
@@ -1495,7 +1504,7 @@ function startRecording() {
             flash(data.error || data.message || "Recording failed", "error");
         } else {
             recordingActive = true;
-            setRecordingTimer(data.recording_started_at);
+            setRecordingTimer(data.recording_elapsed);
             const filenameInput = document.getElementById("filename");
             filenameInput.value = data.filename;
             if (filenameTemplate !== "manual") {
@@ -2036,6 +2045,7 @@ async function loadDiscogsRelease(releaseId) {
         discogsRecordingMode = null;
         window.localStorage.setItem(discogsReferenceStorageKey, String(release.id));
         applyDiscogsRelease(release);
+        document.getElementById("discogsMatches").open = false;
         if (!release.tracks.length) {
             discogsStatus("Release imported. Discogs did not provide a track list.");
             return;
@@ -2111,19 +2121,23 @@ function renderDiscogsResults(results) {
         });
         container.append(card);
     });
-    container.hidden = false;
+    document.getElementById("discogsMatchesSummary").textContent =
+        `Matching releases (${results.length})`;
+    const matches = document.getElementById("discogsMatches");
+    matches.hidden = false;
+    matches.open = true;
 }
 
 async function searchDiscogs() {
     const query = document.getElementById("discogsQuery").value.trim();
     const search = document.getElementById("discogsSearch");
-    const results = document.getElementById("discogsResults");
+    const matches = document.getElementById("discogsMatches");
     if (!query) {
         discogsStatus("Enter a release, artist, or catalogue number.", true);
         return;
     }
     search.disabled = true;
-    results.hidden = true;
+    matches.hidden = true;
     discogsStatus("Searching Discogs…");
     try {
         const payload = await discogsResponse(

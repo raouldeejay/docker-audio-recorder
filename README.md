@@ -320,6 +320,8 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
   - [x] Measure integrated LUFS and true peak, and show the gain needed
   - [x] If the target would clip, show how much and continue only after approval
   - [x] Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
+- [ ] Add recorded releases to Discogs from the app, and show which ones are already there
+- [ ] Rip details in metadata and file tags: who made the rip, the gear used (turntable, cartridge, preamp, interface), and notes, from reusable presets and together with the processing history
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration

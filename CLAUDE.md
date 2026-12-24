@@ -96,6 +96,8 @@ AIFF is converted to WAV for browser playback and kept in a size-limited cache o
 
 All requests go through the server so `DISCOGS_TOKEN` never reaches the browser. Without a token, lookups are cached and limited to 20 per minute.
 
+Collection routes change the token owner's real account. Test them only against `tests/fake_discogs.py` (set `DISCOGS_API_URL`), never with a real token. A collection copy is in exactly one folder, and adding always creates another copy, so the server compares `known_copies` first. The API answers `Allow: GET` for lists, so they cannot be changed. The inventory is loaded slowly in a background thread to stay within 60 requests per minute.
+
 ### Frontend
 
 The UI is split between a large inline script in `templates/index.html` (PCM streaming, recording controls, Discogs) and ES modules in `static/js/` (navigation, theme, library, monitor controls, waveform drawing). They communicate through `window.*` functions such as `isMonitorActive`, `switchQuality`, and `suspendMonitorForLibraryPlayback`, so check both sides when renaming.

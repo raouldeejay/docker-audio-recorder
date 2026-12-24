@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import app as recorder_app
+from tests.fake_discogs import FakeDiscogs
 from audio_recorder.hardware import (
     find_input_selector,
     parse_capture_cards,
@@ -167,6 +168,7 @@ class DiscogsClientTests(unittest.TestCase):
         self.assertEqual(results[0]["artist"], "Artist")
         self.assertEqual(results[0]["title"], "Release")
         self.assertEqual(results[0]["thumbnail"], "https://images.example/release.jpg")
+        self.assertIs(results[0]["in_collection"], False)
         request = urlopen.call_args.args[0]
         self.assertIn("type=release", request.full_url)
         self.assertEqual(request.headers["Authorization"], "Discogs token=secret")
@@ -274,6 +276,124 @@ class DiscogsClientTests(unittest.TestCase):
             DiscogsClient("").search_releases("release")
 
         self.assertIsNone(urlopen.call_args.args[0].get_header("Authorization"))
+
+
+class DiscogsCollectionTests(unittest.TestCase):
+    URL = "/api/discogs/collection"
+
+    def setUp(self):
+        self.fake = FakeDiscogs()
+        self.addCleanup(self.fake.close)
+        for patcher in (
+            patch.object(recorder_app, "DISCOGS_API_URL", self.fake.url),
+            patch.dict(os.environ, {"DISCOGS_TOKEN": "secret"}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        recorder_app.discogs_cache.clear()
+        self.addCleanup(recorder_app.discogs_cache.clear)
+        self.client = recorder_app.app.test_client()
+
+    def _add(self, **changes):
+        body = {"release_id": 42, "folder_id": 7, "known_copies": 0, **changes}
+        return self.client.post(self.URL, json=body)
+
+    def test_shows_and_adds_a_release_without_accidental_duplicates(self):
+        state = self.client.get(f"{self.URL}?release_id=42").json
+        self.assertEqual(state["copies"], [])
+        self.assertEqual([f["name"] for f in state["folders"]], ["Uncategorized", "Ripped"])
+        self.assertEqual(self.fake.changes, [])
+
+        self.assertEqual(self._add().json["copies"], [{"instance_id": 100, "folder_id": 7}])
+        self.assertEqual(self._add().status_code, 409)
+        self.assertEqual(len(self.fake.changes), 1)
+        self.assertEqual(len(self._add(known_copies=1).json["copies"]), 2)
+
+    def test_search_puts_owned_records_first(self):
+        self.fake.inventory = [(3, "Draft"), (4, "Sold"), (5, "Draft"), (5, "For Sale"),
+                               (6, "For Sale"), (7, "For Sale")]
+        inventory = recorder_app._discogs_client().get_inventory("some user", pause=0)
+        self.assertEqual(
+            inventory, {3: "Draft", 4: "Sold", 5: "For Sale", 6: "For Sale", 7: "For Sale"}
+        )
+        found = [{"id": n, "in_collection": n == 40} for n in range(1, 101)]
+        state = {"releases": inventory, "loading": False, "next_load": math.inf}
+        with patch.object(DiscogsClient, "search_releases", return_value=found), \
+                patch.object(recorder_app, "discogs_inventory", state):
+            answer = self.client.get("/api/discogs/search?q=x").json
+        self.assertEqual([r["id"] for r in answer["results"]][:7], [3, 4, 5, 6, 7, 40, 1])
+        self.assertEqual(len(answer["results"]), 25)
+        self.assertEqual(answer["results"][0]["in_inventory"], "Draft")
+        self.assertFalse(answer["inventory_loading"])
+
+    def test_inventory_loads_in_the_background_and_survives_a_failure(self):
+        state = {"releases": None, "loading": False, "next_load": 0.0}
+        with patch.object(recorder_app, "discogs_inventory", state):
+            with patch("app.threading.Thread") as thread:
+                self.assertEqual(recorder_app._discogs_inventory(), ({}, True))
+                self.assertEqual(recorder_app._discogs_inventory(), ({}, True))
+            thread.assert_called_once()
+            self.fake.inventory = [(3, "For Sale")]
+            recorder_app._load_discogs_inventory()
+            self.assertEqual(recorder_app._discogs_inventory(), ({3: "For Sale"}, False))
+            with patch.dict(os.environ, {"DISCOGS_TOKEN": "wrong"}):
+                recorder_app._load_discogs_inventory()
+            self.assertEqual(recorder_app._discogs_inventory(), ({3: "For Sale"}, False))
+
+    def test_compares_recorded_releases_with_a_list(self):
+        self.fake.lists = {"b": [], "Rips": [("release", 42), ("master", 43)], "a": []}
+        lists = self.client.get("/api/discogs/lists").json["lists"]
+        self.assertEqual([item["name"] for item in lists], ["a", "b", "Rips"])
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(recorder_app, "RECORDINGS_ROOT", root):
+            for name, release in (("one", 42), ("two", 43), ("three", 43)):
+                Path(root, f"{name}.wav").write_bytes(b"RIFF")
+                Path(root, f"{name}.wav.json").write_text(json.dumps(
+                    {"artist": "Band", "release_title": "LP", "discogs_release_id": str(release)}
+                ))
+            Path(root, "none.wav").write_bytes(b"RIFF")
+            answer = self.client.get("/api/discogs/lists/2").json
+        self.assertEqual(answer["release_ids"], [42])
+        self.assertEqual(sorted(item["id"] for item in answer["recorded"]), [42, 43])
+        self.assertEqual(self.client.get("/api/discogs/lists/9").status_code, 502)
+        self.assertEqual(self.fake.changes, [])
+
+    def test_moves_only_the_chosen_copy(self):
+        self.fake.copies = [
+            {"release": 42, "instance_id": 5, "folder_id": 1},
+            {"release": 42, "instance_id": 6, "folder_id": 1},
+        ]
+        body = {"release_id": 42, "instance_id": 6, "folder_id": 7}
+        for _ in range(2):
+            moved = self.client.post(f"{self.URL}/move", json=body)
+            self.assertEqual([c["folder_id"] for c in moved.json["copies"]], [1, 7])
+        self.assertEqual(len(self.fake.changes), 1)
+        missing = self.client.post(f"{self.URL}/move", json={**body, "instance_id": 9})
+        self.assertEqual(missing.status_code, 404)
+
+    def test_creates_a_folder_once(self):
+        for name in ("New", "new"):
+            created = self.client.post(f"{self.URL}/folders", json={"name": name})
+            self.assertEqual(created.json, {"folder": {"id": 8, "name": "New"}})
+        self.assertEqual(len(self.fake.changes), 1)
+
+    def test_refuses_bad_input_and_a_missing_or_wrong_token(self):
+        for changes in ({"release_id": "42"}, {"folder_id": 0}, {"folder_id": True}):
+            self.assertEqual(self._add(**changes).status_code, 400, changes)
+        self.assertEqual(self.client.get(f"{self.URL}?release_id=../x").status_code, 400)
+        self.assertEqual(
+            self.client.post(f"{self.URL}/folders", json={"name": " "}).status_code, 400
+        )
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": ""}):
+            self.assertEqual(
+                self.client.get(f"{self.URL}?release_id=42").json, {"available": False}
+            )
+            self.assertEqual(self._add().status_code, 400)
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": "wrong"}):
+            refused = self._add()
+        self.assertEqual(refused.status_code, 502)
+        self.assertIn("rejected", refused.json["error"])
+        self.assertEqual(self.fake.changes, [])
 
 
 class DiscogsApiTests(unittest.TestCase):

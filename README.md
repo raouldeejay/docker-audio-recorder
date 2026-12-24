@@ -86,6 +86,31 @@ AIFF and WAV are written as PCM directly from the shared capture router. FLAC
 The Library can also convert completed recordings to FLAC or MP3 while
 retaining their metadata sidecar.
 
+### Your records in Discogs search
+
+With a personal `DISCOGS_TOKEN`, releases in your Discogs collection or inventory
+come first in the search results, with an icon for **In collection**, **For sale**,
+**Inventory draft**, or **Sold**, so a record can still be found quickly when you
+rip it right after selling it. The inventory loads in the
+background when the page opens and is refreshed every six hours.
+
+### Discogs list
+
+Choose the Discogs list where you keep your rips, and the app shows whether the
+selected release is on it. The Discogs API can only read lists, so **Add on
+Discogs** opens the release page, where you add it yourself. The app checks the
+list again when you return. In the Library it also shows all recorded releases
+that are not on the list yet.
+
+### Discogs collection
+
+With a personal `DISCOGS_TOKEN`, the app shows whether a release is in your
+Discogs collection and in which folder: after you select it on the Recording
+page, and under **Discogs** in the Library. From there you can add it, move your
+copy to another folder, or create a folder such as "Ripped". Nothing changes on
+Discogs until you press a button, a second copy needs confirmation, and the app
+never removes anything. Anyone who can open the app can use these buttons.
+
 ### Rip details
 
 **Rip details** on the Recording page stores who made the rip, the turntable,
@@ -337,7 +362,9 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
   - [x] Measure integrated LUFS and true peak, and show the gain needed
   - [x] If the target would clip, show how much and continue only after approval
   - [x] Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
-- [ ] Add recorded releases to Discogs from the app, to a collection folder of your choice (or a list, if the Discogs API allows adding to one), and show which ones are already there
+- [x] Show whether a release is in your Discogs collection, and add it or move it to a folder of your choice
+- [x] Check recorded releases against a Discogs list, with a link to add missing ones by hand (the Discogs API can only read lists)
+- [x] Show releases from your Discogs collection and inventory first in search results, marked with an icon
 - [x] Link to the Discogs release in file tags and the Library
 - [x] Rip details in metadata and file tags: who made the rip, the gear used (turntable, cartridge, preamp, interface), and notes, from reusable presets and together with the processing history
 - [ ] Recording scheduling

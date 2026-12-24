@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=rip-1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=lists-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -598,6 +598,8 @@
             <section id="discogsImport" class="discogs-import" hidden>
                 <h3>Discogs release reference</h3>
                 <div id="discogsReference" class="discogs-reference" hidden></div>
+                <div id="discogsRecordingList" hidden></div>
+                <div id="discogsRecordingCollection" hidden></div>
                 <div class="discogs-import__search">
                     <input id="discogsQuery" type="search" placeholder="Artist, release, catalogue number"
                            aria-label="Search Discogs releases">
@@ -871,7 +873,14 @@
                 <div id="ripLibraryFields" class="rip-form"></div>
                 <div class="marker-actions">
                     <button id="ripSave" type="button">Save to recording</button>
-                    <a id="ripDiscogs" target="_blank" rel="noopener noreferrer" hidden>View release on Discogs</a>
+                </div>
+            </details>
+            <details id="discogsPanel" class="marker-panel" hidden>
+                <summary>Discogs</summary>
+                <div id="discogsLibraryList"></div>
+                <div id="discogsLibraryCollection"></div>
+                <div class="marker-actions">
+                    <a id="discogsLink" target="_blank" rel="noopener noreferrer">View release on Discogs</a>
                 </div>
             </details>
         </div>
@@ -1902,6 +1911,7 @@ function renderDiscogsReference(release) {
     clear.addEventListener("click", clearDiscogsReference);
     reference.append(image, details, clear);
     reference.hidden = false;
+    window.showDiscogsCollection?.(release.id);
 }
 
 function clearDiscogsReference() {
@@ -1910,6 +1920,7 @@ function clearDiscogsReference() {
     discogsRecordingSide = "";
     discogsRecordingMode = null;
     window.localStorage.removeItem(discogsReferenceStorageKey);
+    window.showDiscogsCollection?.(null);
     document.getElementById("discogsReference").hidden = true;
     document.getElementById("discogsRecordingType").hidden = true;
     document.getElementById("discogsSides").hidden = true;
@@ -2140,6 +2151,28 @@ function addDiscogsThumbnail(card, thumbnail) {
     }
 }
 
+const DISCOGS_BADGE_ICONS = {
+    collection: '<circle cx="8" cy="8" r="6.5"/><circle cx="8" cy="8" r="2"/>',
+    inventory: '<path d="M2 2h5.5L14 8.5 8.5 14 2 7.5z"/><circle cx="5" cy="5" r="1"/>',
+};
+
+function discogsBadges(result) {
+    const badge = (kind, text) => {
+        const element = document.createElement("span");
+        element.className = `discogs-badge discogs-badge--${kind}`;
+        element.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${DISCOGS_BADGE_ICONS[kind]}</svg>`;
+        element.append(text);
+        return element;
+    };
+    const badges = [];
+    if (result.in_collection) badges.push(badge("collection", "In collection"));
+    if (result.in_inventory) {
+        const names = { "For Sale": "For sale", Draft: "Inventory draft", Sold: "Sold" };
+        badges.push(badge("inventory", names[result.in_inventory] || result.in_inventory));
+    }
+    return badges;
+}
+
 function renderDiscogsResults(results) {
     const container = document.getElementById("discogsResults");
     container.innerHTML = "";
@@ -2147,7 +2180,11 @@ function renderDiscogsResults(results) {
         const card = document.createElement("button");
         card.type = "button";
         card.className = "discogs-release-card";
-        card.setAttribute("aria-label", `Select ${result.artist} ${result.title}`.trim());
+        const badges = discogsBadges(result);
+        card.setAttribute("aria-label", [
+            `Select ${result.artist} ${result.title}`.trim(),
+            ...badges.map(badge => badge.textContent),
+        ].join(", "));
         card.setAttribute("aria-pressed", "false");
         card.dataset.releaseId = String(result.id);
         const thumbnail = document.createElement("span");
@@ -2171,6 +2208,12 @@ function renderDiscogsResults(results) {
         label.textContent = [result.label, result.catalog_number]
             .filter(Boolean)
             .join(" — ");
+        if (badges.length) {
+            const row = document.createElement("span");
+            row.className = "discogs-badges";
+            row.append(...badges);
+            details.append(row);
+        }
         details.append(title, artist, release, media, label);
         card.append(details);
         card.addEventListener("click", () => {
@@ -2212,7 +2255,8 @@ async function searchDiscogs() {
             return;
         }
         renderDiscogsResults(payload.results);
-        discogsStatus("Select a release to prepare this recording.");
+        discogsStatus("Select a release to prepare this recording." + (payload.inventory_loading
+            ? " Your inventory is still loading; search again shortly to see it." : ""));
     } catch (error) {
         discogsStatus(error.message || "Discogs search failed", true);
     } finally {

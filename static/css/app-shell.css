@@ -361,6 +361,8 @@
   z-index: 1;
   bottom: 0;
   flex: 0 0 auto;
+  max-height: 70%; /* open panels scroll, so the file list stays reachable */
+  overflow-y: auto;
   display: grid;
   gap: 0.4rem;
   margin-top: 0.75rem;
@@ -910,4 +912,50 @@
 
 .rip-status.is-error {
   color: var(--sl-color-danger-700);
+}
+
+.discogs-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.discogs-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.discogs-badge svg {
+  width: 0.8rem;
+  height: 0.8rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+
+.discogs-release-card .discogs-badge--collection {
+  color: var(--sl-color-success-700);
+}
+
+.discogs-release-card .discogs-badge--inventory {
+  color: var(--sl-color-warning-700);
+}
+
+.discogs-pending {
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.discogs-pending a {
+  color: var(--sl-color-primary-700);
+}
+
+.discogs-release-card:hover:not(:disabled) {
+  background: var(--sl-color-primary-50);
 }

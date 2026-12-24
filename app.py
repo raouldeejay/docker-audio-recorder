@@ -157,6 +157,12 @@ discogs_rate_lock = threading.Lock()
 discogs_anonymous_requests = deque()
 discogs_cache_lock = threading.Lock()
 discogs_cache = {}
+discogs_collection_lock = threading.Lock()
+DISCOGS_SEARCH_RESULTS = 25
+DISCOGS_INVENTORY_TTL_S = 6 * 3600
+DISCOGS_INVENTORY_RETRY_S = 600
+discogs_inventory_lock = threading.Lock()
+discogs_inventory = {"releases": None, "loading": False, "next_load": 0.0}
 
 
 def _discogs_token_configured():
@@ -2161,10 +2167,41 @@ def api_logs():
     return jsonify({"logs": recorder_log[-50:]})
 
 
+def _load_discogs_inventory():
+    wait = DISCOGS_INVENTORY_RETRY_S
+    releases = None
+    try:
+        client = _discogs_client()
+        releases = client.get_inventory(client.get_username())
+        wait = DISCOGS_INVENTORY_TTL_S
+        _log(f"Discogs inventory loaded ({len(releases)} releases)")
+    except (DiscogsError, LookupError, TypeError, AttributeError) as error:
+        _log(f"Discogs inventory could not be loaded: {error!r}")
+    finally:
+        with discogs_inventory_lock:
+            if releases is not None:
+                discogs_inventory["releases"] = releases
+            discogs_inventory["loading"] = False
+            discogs_inventory["next_load"] = time.monotonic() + wait
+
+
+def _discogs_inventory():
+    """Return known inventory at once, and refresh it in the background when due."""
+    if not _discogs_token_configured():
+        return {}, False
+    with discogs_inventory_lock:
+        if not discogs_inventory["loading"] and time.monotonic() >= discogs_inventory["next_load"]:
+            discogs_inventory["loading"] = True
+            threading.Thread(target=_load_discogs_inventory, daemon=True).start()
+        releases = discogs_inventory["releases"]
+        return releases or {}, releases is None and discogs_inventory["loading"]
+
+
 @app.route("/api/discogs/status")
 def api_discogs_status():
     """Tell the UI whether the optional Discogs import is configured."""
     configured = _discogs_token_configured()
+    _discogs_inventory()  # ready by the time someone searches
     return jsonify(
         {
             "configured": configured,
@@ -2190,7 +2227,15 @@ def api_discogs_search():
         )
     except DiscogsError as error:
         return jsonify({"error": str(error)}), error.status
-    return jsonify({"results": results})
+    inventory, loading = _discogs_inventory()
+    results = [
+        {**result, "in_inventory": inventory.get(result.get("id"))} for result in results
+    ]
+    owned = [r for r in results if r.get("in_collection") or r["in_inventory"]]
+    others = [r for r in results if not (r.get("in_collection") or r["in_inventory"])]
+    # Records the user has come first; the rest keeps the order Discogs gave.
+    results = owned + others[:max(0, DISCOGS_SEARCH_RESULTS - len(owned))]
+    return jsonify({"results": results, "inventory_loading": loading})
 
 
 @app.route("/api/discogs/releases/<int:release_id>")
@@ -2204,6 +2249,138 @@ def api_discogs_release(release_id):
     except DiscogsError as error:
         return jsonify({"error": str(error)}), error.status
     return jsonify({"release": release})
+
+
+def _discogs_collection_state(client, username, release_id):
+    return {
+        "available": True,
+        "folders": client.get_folders(username),
+        "copies": client.get_copies(username, release_id),
+    }
+
+
+def _discogs_collection_request(action):
+    """Run an action on the token owner's collection and map failures to responses."""
+    payload = request.args if request.method == "GET" else request.get_json(silent=True)
+    if payload is None or not hasattr(payload, "get"):
+        return jsonify({"error": "Invalid request"}), 400
+    if not _discogs_token_configured():
+        if request.method == "GET":
+            return jsonify({"available": False})
+        return jsonify({"error": "Set DISCOGS_TOKEN to use your Discogs collection"}), 400
+    try:
+        client = _discogs_client()
+        username = _discogs_lookup(("username", client.token), client.get_username)
+        # One change at a time, so a double press cannot add a release twice.
+        with discogs_collection_lock:
+            return action(client, username, payload)
+    except DiscogsError as error:
+        return jsonify({"error": str(error)}), error.status
+    except (LookupError, TypeError, AttributeError) as error:
+        _log(f"Unexpected Discogs collection response: {error!r}")
+        return jsonify({"error": "Discogs returned an invalid response"}), 502
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+
+
+def _positive_id(payload, field):
+    value = payload.get(field)
+    if type(value) is not int or value < 1:
+        raise ValueError(f"A valid {field} is required")
+    return value
+
+
+@app.route("/api/discogs/collection", methods=["GET", "POST"])
+def api_discogs_collection():
+    """Show a release in the user's collection; POST adds one copy of it."""
+    def show(client, username, args):
+        release_id = args.get("release_id", "")
+        if not (release_id.isascii() and release_id.isdigit()):
+            raise ValueError("A valid release_id is required")
+        return jsonify(_discogs_collection_state(client, username, int(release_id)))
+
+    def add(client, username, payload):
+        release_id = _positive_id(payload, "release_id")
+        folder_id = _positive_id(payload, "folder_id")
+        # Only add another copy when the user has seen how many there are.
+        if len(client.get_copies(username, release_id)) != payload.get("known_copies"):
+            return jsonify({"error": "Your Discogs collection changed; check it again first"}), 409
+        client.add_release(username, folder_id, release_id)
+        with discogs_cache_lock:
+            discogs_cache.clear()  # cached searches would still say it is not owned
+        _log(f"Added release {release_id} to the Discogs collection")
+        return jsonify(_discogs_collection_state(client, username, release_id))
+
+    return _discogs_collection_request(show if request.method == "GET" else add)
+
+
+@app.route("/api/discogs/lists")
+def api_discogs_lists():
+    return _discogs_collection_request(lambda client, username, _: jsonify(
+        {"available": True, "lists": client.get_lists(username)}
+    ))
+
+
+@app.route("/api/discogs/lists/<int:list_id>")
+def api_discogs_list(list_id):
+    """Return the releases on one list, and every recorded release to compare."""
+    def show(client, _username, _payload):
+        recorded = {}
+        for recording in list_recordings():
+            metadata = recording["metadata"]
+            release_id = str(
+                metadata.get("discogs_release_id")
+                or metadata.get("discogs", {}).get("release_id") or ""
+            )
+            if release_id.isascii() and release_id.isdigit():
+                recorded.setdefault(int(release_id), {
+                    "id": int(release_id),
+                    "artist": metadata.get("artist", ""),
+                    "title": metadata.get("release_title", ""),
+                })
+        return jsonify({
+            "available": True,
+            "release_ids": client.get_list_releases(list_id),
+            "recorded": list(recorded.values()),
+        })
+
+    return _discogs_collection_request(show)
+
+
+@app.route("/api/discogs/collection/move", methods=["POST"])
+def api_discogs_collection_move():
+    """Move one copy of a release to another folder."""
+    def move(client, username, payload):
+        release_id = _positive_id(payload, "release_id")
+        instance_id = _positive_id(payload, "instance_id")
+        folder_id = _positive_id(payload, "folder_id")
+        copies = client.get_copies(username, release_id)
+        copy = next((c for c in copies if c["instance_id"] == instance_id), None)
+        if copy is None:
+            return jsonify({"error": "This copy is no longer in your Discogs collection"}), 404
+        if copy["folder_id"] != folder_id:
+            client.move_copy(username, copy, release_id, folder_id)
+            _log(f"Moved release {release_id} to another Discogs folder")
+        return jsonify(_discogs_collection_state(client, username, release_id))
+
+    return _discogs_collection_request(move)
+
+
+@app.route("/api/discogs/collection/folders", methods=["POST"])
+def api_discogs_collection_folder():
+    """Create a collection folder, or return the existing one with that name."""
+    def create(client, username, payload):
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            raise ValueError("Enter a folder name of at most 100 characters")
+        name = name.strip()
+        folder = next(
+            (f for f in client.get_folders(username) if f["name"].casefold() == name.casefold()),
+            None,
+        )
+        return jsonify({"folder": folder or client.create_folder(username, name)})
+
+    return _discogs_collection_request(create)
 
 
 @app.route("/api/discogs/releases/<int:release_id>/thumbnail")

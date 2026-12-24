@@ -13,7 +13,7 @@ const STORAGE_KEY = "ripDetails";
 let presets = [];
 const forms = [];
 
-async function request(url, method = "GET", body = undefined) {
+export async function request(url, method = "GET", body = undefined) {
   const response = await fetch(url, {
     method,
     cache: "no-store",
@@ -25,7 +25,7 @@ async function request(url, method = "GET", body = undefined) {
   return payload;
 }
 
-function element(tag, properties = {}, ...children) {
+export function element(tag, properties = {}, ...children) {
   const node = Object.assign(document.createElement(tag), properties);
   node.append(...children);
   return node;
@@ -161,7 +161,6 @@ function initRecordingForm() {
 
 const panel = document.getElementById("ripPanel");
 const capture = document.getElementById("ripCapture");
-const discogsLink = document.getElementById("ripDiscogs");
 const saveButton = document.getElementById("ripSave");
 let libraryForm = null;
 let active = null;
@@ -185,9 +184,6 @@ export function openRip(recording) {
   libraryForm.fill(metadata.rip);
   libraryForm.say("");
   capture.textContent = describeCapture(metadata.rip);
-  const release = String(metadata.discogs_release_id || metadata.discogs?.release_id || "");
-  discogsLink.hidden = !/^\d+$/.test(release);
-  discogsLink.href = discogsLink.hidden ? "" : `https://www.discogs.com/release/${release}`;
   panel.hidden = false;
 }
 

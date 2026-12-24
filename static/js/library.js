@@ -1,5 +1,5 @@
-import { closeClicks, initClicks, openClicks } from "./clicks.js?v=rip-1";
-import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=rip-1";
+import { closeClicks, initClicks, openClicks } from "./clicks.js?v=lists-1";
+import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=lists-1";
 import {
   closeMarkers,
   drawMarkerLines,
@@ -7,9 +7,10 @@ import {
   initMarkers,
   openMarkers,
   renderMarkers,
-} from "./markers.js?v=rip-1";
-import { closeRip, openRip } from "./rip.js?v=rip-1";
-import { drawWaveform } from "./waveform.js?v=rip-1";
+} from "./markers.js?v=lists-1";
+import { closeRip, openRip } from "./rip.js?v=lists-1";
+import { closeCollection, openCollection } from "./collection.js?v=lists-1";
+import { drawWaveform } from "./waveform.js?v=lists-1";
 
 const list = document.getElementById("recordingList");
 const status = document.getElementById("libraryStatus");
@@ -258,6 +259,7 @@ function stopPlayback(clear = false) {
     closeClicks();
     closeLoudness();
     closeRip();
+    closeCollection();
   }
   renderPlaybackTransport();
 }
@@ -283,7 +285,10 @@ function togglePlayback(recording, button) {
   openClicks(recording.path);
   openLoudness(recording.path);
   openRip(recording);
+  openCollection(recording);
   player.play().catch(error => {
+    // Switching quickly cancels the previous start, which must not close this one.
+    if (activeRecordingPath !== recording.path) return;
     setStatus(error.message || "Playback failed", true);
     stopPlayback(true);
   });

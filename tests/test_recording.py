@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from array import array
 import json
 import io
 import os
@@ -29,6 +30,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
 from audio_recorder.gaps import HOP, find_gaps, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import plan_sections, plan_tracks
@@ -512,6 +514,81 @@ class MarkerTests(unittest.TestCase):
         markers = normalize_markers([{"start": 1, "label": "a\tb\nc"}])
 
         self.assertEqual(format_labels(markers), "1.000000\t1.000000\ta b c\n")
+
+
+def write_clicky_wav(path, clicks, drums=(), rate=48000, seconds=12):
+    """Write quiet stereo noise with one-channel clicks and centred drum hits."""
+    noise = random.Random(5)
+    second = [noise.randint(-60, 60) for _ in range(rate * 2)]
+    samples = array("h", second * seconds)
+    for at in clicks:
+        for offset in range(12):
+            samples[(round(at * rate) + offset) * 2] = 12000 if offset % 2 else -12000
+    for at in drums:
+        for offset in range(rate // 10):
+            level = int(12000 * 0.5 ** (offset / (rate * 0.015)))
+            value = noise.randint(-level, level)
+            for channel in (0, 1):
+                samples[(round(at * rate) + offset) * 2 + channel] = value
+    recorder = WavRecorder(str(path), rate, 2, 16)
+    recorder.write(samples.tobytes())
+    recorder.close()
+
+
+class ClickTests(unittest.TestCase):
+    def test_finds_clicks_but_not_drums_across_chunks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "a.wav")
+            expected = [0.0, 3.0, 9.9999, 10.03, 11.999]
+            write_clicky_wav(path, expected, drums=(1.0, 5.0, 7.5))
+
+            found = detect_clicks(path, 48000, 20)
+
+            self.assertEqual(len(found), len(expected), found)
+            for click, at in zip(found, expected):
+                self.assertLessEqual(click["start"], at + 1e-6)
+                self.assertGreaterEqual(click["end"], at + 11 / 48000)
+                self.assertLess(click["end"] - click["start"], 0.002)
+
+    def test_finds_scratches_at_both_speeds_but_not_beats(self):
+        noise = random.Random(3)
+
+        def hits(times):
+            return [{"start": t} for t in sorted(times)]
+
+        stray = [noise.uniform(0, 300) for _ in range(150)]
+        for speed, turn in (("33", 1.8), ("45", 60 / 45)):
+            # A slightly fast turntable, and one turn hidden by music.
+            scratch = [40 + n * turn * 1.001 for n in range(12) if n != 5]
+            clicks = hits(stray + scratch)
+            found, repeating = find_scratches(clicks)
+            self.assertEqual(found, speed)
+            self.assertLessEqual(set(scratch), {clicks[i]["start"] for i in repeating})
+            self.assertLessEqual(len(repeating), len(scratch) + 2)
+            beats = hits(n * turn / 4 for n in range(400))
+            self.assertEqual(find_scratches(beats), (None, set()))
+        self.assertEqual(find_scratches(hits(stray)), (None, set()))
+        self.assertEqual(find_scratches([]), (None, set()))
+
+    def test_scratch_includes_its_weaker_clicks(self):
+        weak = [{"start": 1 + n * 1.8, "end": 1.001 + n * 1.8, "score": 12.0} for n in range(6)]
+        lone = {"start": 3.5, "end": 3.501, "score": 12.0}
+        clicks = sorted([*weak, lone], key=lambda click: click["start"])
+        with patch("audio_recorder.clicks.detect_clicks", return_value=clicks):
+            found, speed = detect_all_clicks("a.wav", 48000, 20)
+        self.assertEqual((found, speed), (weak, "33"))
+
+    def test_marks_the_click_heard_just_before(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "a.wav")
+            write_clicky_wav(path, [3.0, 5.0, 5.2])
+
+            first = find_heard_click(path, 48000, 5.6)
+            second = find_heard_click(path, 48000, 5.6, [first])
+
+            self.assertEqual(sorted(round(c["start"], 2) for c in (first, second)), [5.0, 5.2])
+            self.assertIsNone(find_heard_click(path, 48000, 5.6, [first, second]))
+            self.assertIsNone(find_heard_click(path, 48000, 2.5))
 
 
 class GapTests(unittest.TestCase):
@@ -1058,6 +1135,39 @@ class RecordingLibraryApiTests(unittest.TestCase):
         recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
         recorder_app.is_recording = True
         self.assertEqual(self.client.get(url).status_code, 409)
+
+    def test_click_api_keeps_manual_clicks_and_never_changes_audio(self):
+        path = Path(self.root.name, "side.wav")
+        write_clicky_wav(path, [2.0, 6.0])
+        original = path.read_bytes()
+        base = "/api/recordings/clicks"
+        marked = self.client.post(f"{base}/mark", json={"path": "side.wav", "time": 2.4})
+        self.assertEqual(marked.status_code, 200)
+        self.assertAlmostEqual(marked.get_json()["click"]["start"], 2.0, delta=0.001)
+
+        detected = self.client.post(f"{base}/detect", json={"path": "side.wav"}).get_json()
+
+        self.assertEqual(detected["detected"], 2)
+        self.assertEqual([c["label"].split()[0] for c in detected["clicks"]], ["manual", "auto"])
+        self.assertEqual(self.client.get(f"{base}?path=side.wav").get_json()["clicks"], detected["clicks"])
+
+        removed = self.client.delete(
+            base, json={"path": "side.wav", "start": detected["clicks"][1]["start"]}
+        )
+        self.assertEqual(len(removed.get_json()["clicks"]), 1)
+        self.assertEqual(path.read_bytes(), original)
+        for body, status in (
+            ({"path": "side.wav", "time": 4}, 404),
+            ({"path": "side.wav", "time": "4"}, 400),
+            ({"path": "../side.wav", "time": 4}, 400),
+        ):
+            self.assertEqual(self.client.post(f"{base}/mark", json=body).status_code, status)
+        self.client.patch("/api/recordings", json={"path": "side.wav", "filename": "new"})
+        self.assertTrue(Path(self.root.name, "new.wav.clicks.txt").exists())
+        recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
+        recorder_app.is_recording = True
+        busy = self.client.post(f"{base}/detect", json={"path": "new.wav"})
+        self.assertEqual(busy.status_code, 409)
 
     def test_imports_labels_and_clears_markers(self):
         recording = self._write_wav("side.wav")

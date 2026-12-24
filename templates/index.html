@@ -835,6 +835,31 @@
                     <input id="markerImportFile" type="file" accept=".txt,text/plain" hidden>
                 </div>
             </details>
+            <details id="clickPanel" class="marker-panel" hidden>
+                <summary id="clickSummary">Clicks (0)</summary>
+                <div class="marker-actions">
+                    <label for="clickSensitivity">Sensitivity</label>
+                    <select id="clickSensitivity">
+                        <option value="low">Low</option>
+                        <option value="normal" selected>Normal</option>
+                        <option value="high">High</option>
+                    </select>
+                    <button id="clickDetect" type="button">Detect clicks</button>
+                    <button id="clickMark" type="button"
+                            title="Press right after you hear a click while listening. Shortcut: C">Mark heard click (C)</button>
+                </div>
+                <div id="clickReview" hidden>
+                    <canvas id="clickWaveform" class="library-waveform marker-waveform"
+                            aria-label="Waveform around the selected click"></canvas>
+                    <p id="clickInfo" class="library-player-time"></p>
+                    <div class="marker-actions">
+                        <button id="clickPrevious" type="button">Previous</button>
+                        <button id="clickNext" type="button">Next</button>
+                        <button id="clickListen" type="button">Listen</button>
+                        <button id="clickRemove" type="button">Not a click</button>
+                    </div>
+                </div>
+            </details>
         </div>
     </section>
     </main>

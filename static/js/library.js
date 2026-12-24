@@ -1,3 +1,4 @@
+import { closeClicks, initClicks, openClicks } from "./clicks.js?v=markers-1";
 import {
   closeMarkers,
   drawMarkerLines,
@@ -252,6 +253,7 @@ function stopPlayback(clear = false) {
     activePlayButton = null;
     activeWaveform = null;
     closeMarkers();
+    closeClicks();
   }
   renderPlaybackTransport();
 }
@@ -274,6 +276,7 @@ function togglePlayback(recording, button) {
   renderPlaybackTransport(recording);
   loadTransportWaveform(recording.path);
   openMarkers(recording.path);
+  openClicks(recording.path);
   player.play().catch(error => {
     setStatus(error.message || "Playback failed", true);
     stopPlayback(true);
@@ -487,6 +490,11 @@ export function initLibrary() {
     onError: message => setStatus(message, true),
     onInfo: message => setStatus(message),
     onExported: loadRecordings,
+  });
+  initClicks({
+    player,
+    onError: message => setStatus(message, true),
+    onInfo: message => setStatus(message),
   });
   player.addEventListener("play", startPlayback);
   player.addEventListener("pause", finishPlayback);

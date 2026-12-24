@@ -41,6 +41,13 @@ from audio_recorder.hardware import (
     read_capture_hwcaps,
 )
 from audio_recorder.discogs import DiscogsClient, DiscogsError
+from audio_recorder.clicks import (
+    MAX_CLICKS,
+    SENSITIVITY,
+    detect_all_clicks,
+    find_heard_click,
+    overlaps,
+)
 from audio_recorder.gaps import find_gaps, measure_levels, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import (
@@ -66,6 +73,7 @@ engine_lock = threading.RLock()
 playback_cache_lock = threading.Lock()
 recording_conversion_lock = threading.Lock()
 waveform_generation_lock = threading.Lock()
+clicks_lock = threading.Lock()
 # Temporary A/B: record with standalone `arecord -t wav` (no monitor pipe/fan-out).
 RECORD_ONLY_MODE = False
 direct_record_process = None
@@ -893,16 +901,53 @@ def _recording_labels_path(recording):
     return recording.with_name(f"{recording.name}.labels.txt")
 
 
+def _recording_clicks_path(recording):
+    return recording.with_name(f"{recording.name}.clicks.txt")
+
+
 SPLIT_TEMPORARY_PREFIX = ".split-"
 
 # Files that must follow a recording when it is renamed, converted, or deleted.
-RECORDING_SIDECARS = (_recording_metadata_path, _waveform_cache_path, _recording_labels_path)
+RECORDING_SIDECARS = (
+    _recording_metadata_path,
+    _waveform_cache_path,
+    _recording_labels_path,
+    _recording_clicks_path,
+)
 
 
 def _write_text_atomically(path, text):
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
+
+
+def _read_recording_clicks(recording):
+    labels = _recording_clicks_path(recording)
+    if not labels.is_file() or labels.is_symlink():
+        return []
+    return parse_labels(labels.read_text(encoding="utf-8"), MAX_CLICKS)
+
+
+def _save_recording_clicks(recording, clicks):
+    """Store clicks as Audacity region labels and return them in time order."""
+    clicks = normalize_markers(clicks, MAX_CLICKS)
+    if not recording.is_file():
+        raise FileNotFoundError("Recording not found")  # renamed during a long scan
+    if clicks:
+        _write_text_atomically(_recording_clicks_path(recording), format_labels(clicks))
+    else:
+        _recording_clicks_path(recording).unlink(missing_ok=True)
+    return clicks
+
+
+def _click_label(click, source):
+    repeats = f" {click['speed']}rpm" if "speed" in click else ""
+    return {
+        "start": click["start"],
+        "end": click["end"],
+        "label": f"{source} {click['score']:.0f}{repeats}",
+    }
 
 
 def _read_recording_markers(recording):
@@ -2325,6 +2370,97 @@ def api_save_recording_markers():
         _log(f"Failed to save markers: {e}")
         return jsonify({"error": "Failed to save markers"}), 500
     return jsonify({"markers": markers})
+
+
+def _clicks_request(action):
+    """Resolve the recording for a click request and map failures to responses."""
+    payload = request.args if request.method == "GET" else request.get_json(silent=True)
+    if payload is None or not hasattr(payload, "get"):
+        return jsonify({"error": "Invalid request"}), 400
+    try:
+        recording = _recording_library_path(payload.get("path"))
+        if recording == _active_recording_path():
+            return jsonify({"error": "Cannot analyse the active recording"}), 409
+        return action(recording, payload)
+    except FileNotFoundError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except (OSError, RuntimeError) as e:
+        _log(f"Click request failed: {e}")
+        return jsonify({"error": "Failed to analyse recording"}), 500
+
+
+@app.route("/api/recordings/clicks")
+def api_recording_clicks():
+    return _clicks_request(
+        lambda recording, _: jsonify({"clicks": _read_recording_clicks(recording)})
+    )
+
+
+@app.route("/api/recordings/clicks/detect", methods=["POST"])
+def api_detect_recording_clicks():
+    """Replace automatically found clicks; clicks marked by hand are kept."""
+    def detect(recording, payload):
+        min_score = SENSITIVITY.get(payload.get("sensitivity", "normal"))
+        if min_score is None:
+            raise ValueError("Unknown sensitivity")
+        if _recording_active():
+            return jsonify({"error": "Stop recording before detecting clicks"}), 409
+        _, rate, _ = probe_audio(recording)
+        with clicks_lock:
+            found, speed = detect_all_clicks(recording, rate, min_score)
+            if len(found) > MAX_CLICKS:
+                raise ValueError("Too many clicks found; use a lower sensitivity")
+            manual = [
+                click for click in _read_recording_clicks(recording)
+                if not click["label"].startswith("auto")
+            ]
+            automatic = [_click_label(c, "auto") for c in found if not overlaps(c, manual)]
+            clicks = _save_recording_clicks(recording, manual + automatic)
+        return jsonify({
+            "clicks": clicks,
+            "detected": len(found),
+            "repeating": sum("speed" in click for click in found),
+            "speed": speed,
+        })
+
+    return _clicks_request(detect)
+
+
+@app.route("/api/recordings/clicks/mark", methods=["POST"])
+def api_mark_recording_click():
+    """Mark the click someone just heard while listening."""
+    def mark(recording, payload):
+        heard_at = payload.get("time")
+        if isinstance(heard_at, bool) or not isinstance(heard_at, (int, float)):
+            raise ValueError("Time must be a number")
+        if not 0 <= heard_at < math.inf:
+            raise ValueError("Time must be zero or later")
+        _, rate, _ = probe_audio(recording)
+        with clicks_lock:
+            clicks = _read_recording_clicks(recording)
+            click = find_heard_click(recording, rate, heard_at, clicks)
+            if click is None:
+                return jsonify({"error": "No unmarked click found just before this moment"}), 404
+            click = normalize_markers([_click_label(click, "manual")])[0]
+            clicks = _save_recording_clicks(recording, [*clicks, click])
+        return jsonify({"click": click, "clicks": clicks})
+
+    return _clicks_request(mark)
+
+
+@app.route("/api/recordings/clicks", methods=["DELETE"])
+def api_remove_recording_click():
+    def remove(recording, payload):
+        with clicks_lock:
+            clicks = _read_recording_clicks(recording)
+            kept = [click for click in clicks if click["start"] != payload.get("start")]
+            if len(kept) == len(clicks):
+                raise FileNotFoundError("Click not found")
+            return jsonify({"clicks": _save_recording_clicks(recording, kept)})
+
+    return _clicks_request(remove)
 
 
 @app.route("/api/recordings/tracks/suggest")

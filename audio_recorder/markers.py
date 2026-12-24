@@ -11,12 +11,12 @@ MAX_MARKERS = 999
 MAX_LABEL_LENGTH = 200
 
 
-def normalize_markers(markers):
+def normalize_markers(markers, max_markers=MAX_MARKERS):
     """Validate markers and return them in time order."""
     if not isinstance(markers, list):
         raise ValueError("Markers must be a list")
-    if len(markers) > MAX_MARKERS:
-        raise ValueError(f"Too many markers (maximum {MAX_MARKERS})")
+    if len(markers) > max_markers:
+        raise ValueError(f"Too many markers (maximum {max_markers})")
     normalized = []
     for marker in markers:
         if not isinstance(marker, dict):
@@ -35,7 +35,7 @@ def normalize_markers(markers):
     return sorted(normalized, key=lambda marker: (marker["start"], marker["end"]))
 
 
-def parse_labels(text):
+def parse_labels(text, max_markers=MAX_MARKERS):
     """Read an Audacity label file."""
     if not isinstance(text, str):
         raise ValueError("Labels must be text")
@@ -51,7 +51,7 @@ def parse_labels(text):
             raise ValueError(f"Line {number} is not an Audacity label") from exc
         label = fields[2] if len(fields) > 2 else ""
         markers.append({"start": start, "end": end, "label": label})
-    return normalize_markers(markers)
+    return normalize_markers(markers, max_markers)
 
 
 def format_labels(markers):

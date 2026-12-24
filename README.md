@@ -106,6 +106,24 @@ Audacity's *File > Import > Labels*, and labels edited in Audacity can be
 imported back. No marker file format is shared with Ableton Live, so
 Live has no marker import yet.
 
+### Click detection
+
+Open **Clicks** under the Library player to find clicks and pops. Detection
+only builds a list; it never changes audio.
+
+- **Detect clicks** scans the whole recording at the chosen sensitivity.
+  Scanning again replaces automatic results and keeps clicks marked by hand.
+- Clicks that return every turn of the record (1.8 s at 33⅓ rpm, 1.333 s at
+  45 rpm) are labelled as repeating, which points to a scratch. Weaker clicks in
+  such a series are included at every sensitivity. The speed is worked out from
+  the recording. Music at 133 or 180 BPM can repeat at the same interval.
+- **Mark heard click**, or the **C** key, marks the most likely click in the
+  second before you pressed it. Press again to mark the next most likely one.
+- Step through the list, listen to each one, and use **Not a click** to remove
+  mistakes. Short electronic percussion can look like a click.
+
+Clicks are stored as `<recording>.clicks.txt`, also an Audacity label file.
+
 ### Track export
 
 **Export tracks** writes one file per marker to a new folder named after the
@@ -217,7 +235,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Waveform display of the live input and finished recordings
 - [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [x] Export tracks from markers, keeping the original recording
-- [ ] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list
+- [x] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list
 - [ ] Click repair of identified clicks only, into a separate copy; all other samples stay identical
 - [x] Library markers with Audacity label import and export
 - [ ] Marker export for Ableton Live (locators / warp markers)

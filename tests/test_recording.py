@@ -31,6 +31,7 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
+from audio_recorder.loudness import measure_loudness
 from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
 from audio_recorder.gaps import HOP, confirm_start, find_gaps, suggest_tracks
@@ -642,6 +643,39 @@ class ClickTests(unittest.TestCase):
             self.assertEqual(sorted(round(c["start"], 2) for c in (first, second)), [5.0, 5.2])
             self.assertIsNone(find_heard_click(path, 48000, 5.6, [first, second]))
             self.assertIsNone(find_heard_click(path, 48000, 2.5))
+
+
+def write_tone(path, level, seconds=6, spike=None):
+    """Write a 1 kHz stereo tone, optionally with one full-scale sample."""
+    amplitude = 32768 * 10 ** (level / 20)
+    cycle = [round(amplitude * math.sin(2 * math.pi * i / 48)) for i in range(48)]
+    samples = array("h", [v for v in cycle for _ in (0, 1)] * (1000 * seconds))
+    if spike is not None:
+        samples[round(spike * 48000) * 2] = 32767
+    recorder = WavRecorder(str(path), 48000, 2, 16)
+    recorder.write(samples.tobytes())
+    recorder.close()
+
+
+class LoudnessTests(unittest.TestCase):
+    def test_measures_reference_tone_and_locates_the_peak(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "tone.wav")
+            # EBU Tech 3341: a stereo 1 kHz sine at -23 dBFS measures -23 LUFS.
+            write_tone(path, -23)
+            tone = measure_loudness(path)
+            self.assertAlmostEqual(tone["integrated"], -23, delta=0.1)
+            self.assertAlmostEqual(tone["sample_peak"], -23, delta=0.1)
+            self.assertAlmostEqual(tone["true_peak"], -23, delta=0.2)
+
+            write_tone(path, -23, spike=4.25)
+            spiked = measure_loudness(path)
+            self.assertAlmostEqual(spiked["sample_peak"], 0, delta=0.1)
+            self.assertAlmostEqual(spiked["peak_at"], 4.25, delta=0.11)
+
+            write_tone(path, -90)
+            with self.assertRaises(ValueError):
+                measure_loudness(path)
 
 
 class GapTests(unittest.TestCase):
@@ -1368,6 +1402,28 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.assertEqual(waveform["points"][0], [0.25, 0.25])
         self.assertEqual(waveform["points"][-1], [0.75, 0.75])
         self.assertTrue(Path(f"{recording}.waveform.json").exists())
+
+    def test_loudness_is_saved_until_the_audio_changes(self):
+        path = Path(self.root.name, "side.wav")
+        write_tone(path, -20)
+        original = path.read_bytes()
+        url, body = "/api/recordings/loudness", {"path": "side.wav"}
+        self.assertIsNone(self.client.get(url, query_string=body).get_json()["loudness"])
+
+        measured = self.client.post(url, json=body).get_json()["loudness"]
+
+        self.assertAlmostEqual(measured["integrated"], -20, delta=0.1)
+        self.assertEqual(self.client.get(url, query_string=body).get_json()["loudness"], measured)
+        self.assertEqual(path.read_bytes(), original)
+        self.client.patch("/api/recordings", json={"path": "side.wav", "filename": "new"})
+        renamed = {"path": "new.wav"}
+        self.assertEqual(self.client.get(url, query_string=renamed).get_json()["loudness"], measured)
+        write_tone(Path(self.root.name, "new.wav"), -30, seconds=5)
+        self.assertIsNone(self.client.get(url, query_string=renamed).get_json()["loudness"])
+
+        recorder_app.wav_recorder = SimpleNamespace(path="other.wav")
+        recorder_app.is_recording = True
+        self.assertEqual(self.client.post(url, json=renamed).status_code, 409)
 
     def test_repaired_copy_changes_only_approved_clicks(self):
         path = Path(self.root.name, "side.wav")

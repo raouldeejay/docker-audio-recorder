@@ -49,6 +49,7 @@ from audio_recorder.clicks import (
     overlaps,
 )
 from audio_recorder.gaps import confirm_start, find_gaps, measure_levels, suggest_tracks
+from audio_recorder.loudness import measure_loudness
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.repair import repair_copy, write_preview
 from audio_recorder.splitting import (
@@ -906,6 +907,10 @@ def _recording_clicks_path(recording):
     return recording.with_name(f"{recording.name}.clicks.txt")
 
 
+def _recording_loudness_path(recording):
+    return recording.with_name(f"{recording.name}.loudness.json")
+
+
 SPLIT_TEMPORARY_PREFIX = ".split-"
 
 # Files that must follow a recording when it is renamed, converted, or deleted.
@@ -914,6 +919,7 @@ RECORDING_SIDECARS = (
     _waveform_cache_path,
     _recording_labels_path,
     _recording_clicks_path,
+    _recording_loudness_path,
 )
 
 
@@ -921,6 +927,26 @@ def _write_text_atomically(path, text):
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(path)
+
+
+def _audio_version(recording):
+    """Identify file contents, so a converted copy never reuses a measurement."""
+    details = recording.stat()
+    return [details.st_size, details.st_mtime_ns]
+
+
+def _read_recording_loudness(recording):
+    """Return a saved measurement, or None if there is none for this audio."""
+    saved = _recording_loudness_path(recording)
+    if not saved.is_file() or saved.is_symlink():
+        return None
+    try:
+        loudness = json.loads(saved.read_text(encoding="utf-8"))
+        if loudness.pop("version") != _audio_version(recording):
+            return None
+    except (ValueError, KeyError, AttributeError):
+        return None
+    return loudness
 
 
 def _read_recording_clicks(recording):
@@ -2405,8 +2431,8 @@ def api_save_recording_markers():
     return jsonify({"markers": markers})
 
 
-def _clicks_request(action):
-    """Resolve the recording for a click request and map failures to responses."""
+def _analysis_request(action):
+    """Resolve the recording for an analysis request and map failures to responses."""
     payload = request.args if request.method == "GET" else request.get_json(silent=True)
     if payload is None or not hasattr(payload, "get"):
         return jsonify({"error": "Invalid request"}), 400
@@ -2420,13 +2446,34 @@ def _clicks_request(action):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except (OSError, RuntimeError) as e:
-        _log(f"Click request failed: {e}")
+        _log(f"Analysis request failed: {e}")
         return jsonify({"error": "Failed to analyse recording"}), 500
+
+
+@app.route("/api/recordings/loudness", methods=["GET", "POST"])
+def api_recording_loudness():
+    """Return the saved loudness; POST measures it. The audio is only read."""
+    def loudness(recording, _):
+        if request.method == "GET":
+            return jsonify({"loudness": _read_recording_loudness(recording)})
+        if _recording_active():
+            return jsonify({"error": "Stop recording before measuring loudness"}), 409
+        with waveform_generation_lock:
+            version = _audio_version(recording)
+            measured = measure_loudness(recording)
+            if not recording.is_file():
+                raise FileNotFoundError("Recording not found")  # renamed meanwhile
+            _write_text_atomically(
+                _recording_loudness_path(recording), json.dumps({**measured, "version": version})
+            )
+        return jsonify({"loudness": measured})
+
+    return _analysis_request(loudness)
 
 
 @app.route("/api/recordings/clicks")
 def api_recording_clicks():
-    return _clicks_request(
+    return _analysis_request(
         lambda recording, _: jsonify({"clicks": _read_recording_clicks(recording)})
     )
 
@@ -2458,7 +2505,7 @@ def api_detect_recording_clicks():
             "speed": speed,
         })
 
-    return _clicks_request(detect)
+    return _analysis_request(detect)
 
 
 @app.route("/api/recordings/clicks/mark", methods=["POST"])
@@ -2480,7 +2527,7 @@ def api_mark_recording_click():
             clicks = _save_recording_clicks(recording, [*clicks, click])
         return jsonify({"click": click, "clicks": clicks})
 
-    return _clicks_request(mark)
+    return _analysis_request(mark)
 
 
 @app.route("/api/recordings/clicks/confirm", methods=["POST"])
@@ -2495,7 +2542,7 @@ def api_confirm_recording_click():
             click["label"] = click["label"].replace("auto", "confirmed", 1)
             return jsonify({"clicks": _save_recording_clicks(recording, clicks)})
 
-    return _clicks_request(confirm)
+    return _analysis_request(confirm)
 
 
 @app.route("/api/recordings/clicks/preview")
@@ -2516,7 +2563,7 @@ def api_preview_click_repair():
         response.headers["Cache-Control"] = "no-store"
         return response
 
-    return _clicks_request(preview)
+    return _analysis_request(preview)
 
 
 @app.route("/api/recordings/clicks/repair", methods=["POST"])
@@ -2531,7 +2578,7 @@ def api_repair_recording():
         _log(f"Repaired {repaired} clicks → {relative_path}")
         return jsonify({"path": relative_path, "repaired": repaired})
 
-    return _clicks_request(repair)
+    return _analysis_request(repair)
 
 
 @app.route("/api/recordings/clicks", methods=["DELETE"])
@@ -2544,7 +2591,7 @@ def api_remove_recording_click():
                 raise FileNotFoundError("Click not found")
             return jsonify({"clicks": _save_recording_clicks(recording, kept)})
 
-    return _clicks_request(remove)
+    return _analysis_request(remove)
 
 
 @app.route("/api/recordings/tracks/suggest")

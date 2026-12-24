@@ -72,6 +72,7 @@ The filesystem is the only store; there is no database. Each recording can have 
 - `<recording>.json`: user metadata plus optional Discogs release/side context. Written before recording starts and removed if the start fails.
 - `<recording>.waveform.json`: peaks saved when recording stops. Generated on first view for older files, but never during a recording.
 - `<recording>.labels.txt`: markers, stored directly as an Audacity label file (`audio_recorder/markers.py`). Neither Audacity nor Ableton Live is known to read markers embedded in WAV or AIFF.
+- `<recording>.loudness.json`: EBU R128 measurement, ignored when the file size or modification time no longer matches.
 - `<recording>.clicks.txt`: detected clicks in the same label format, labelled `auto <dB>`, `confirmed <dB>`, or `manual <dB>`, plus ` 33rpm` or ` 45rpm` when the click returns every turn of the record. A new scan replaces only the `auto` ones.
 
 Click detection (`audio_recorder/clicks.py`) only locates clicks; repair (`audio_recorder/repair.py`) must never touch samples outside the listed regions, and never writes to the source recording. Unconfirmed `auto` clicks are repaired only when they repeat every turn (`_repairable`). It works on 1 ms block peaks because pure Python cannot visit every sample of a side on a Pi. When changing `find_scratches`, compare 1.8 s and 1.333 s with unrelated intervals on real recordings: four beats at 133 or 180 BPM last exactly one turn.

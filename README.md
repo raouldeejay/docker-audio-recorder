@@ -142,6 +142,15 @@ remove the click from the list and create a new copy, or delete the copy.
 - WAV, AIFF, and FLAC (16, 24, or 32-bit) are supported. MP3 is not, because it
   would have to be re-encoded completely.
 
+### Loudness
+
+Open **Loudness** under the Library player and press **Measure loudness** for the
+integrated loudness (LUFS), loudness range, and true peak. Enter a target to see
+how much gain it needs and whether that would clip. **Go to highest peak** shows
+what limits the level; on vinyl this is often a single click, which can be
+repaired first. Measuring never changes the audio. The result is saved as
+`<recording>.loudness.json`.
+
 ### Track export
 
 **Export tracks** writes one file per marker to a new folder named after the
@@ -263,7 +272,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence
 - [x] Convert completed Library recordings to FLAC or MP3
 - [ ] Loudness: maximize to a peak ceiling, or reach a target LUFS, always in a copy
-  - Measure integrated LUFS and true peak first, and show the gain needed
+  - [x] Measure integrated LUFS and true peak, and show the gain needed
   - If the target would clip, show how much and continue only after approval
   - Keep a history of processing steps and settings in the metadata sidecar and file tags; the untouched original makes every step reversible, including clipping
 - [ ] Recording scheduling

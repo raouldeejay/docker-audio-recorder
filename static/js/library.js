@@ -1,4 +1,5 @@
 import { closeClicks, initClicks, openClicks } from "./clicks.js?v=markers-1";
+import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=markers-1";
 import {
   closeMarkers,
   drawMarkerLines,
@@ -254,6 +255,7 @@ function stopPlayback(clear = false) {
     activeWaveform = null;
     closeMarkers();
     closeClicks();
+    closeLoudness();
   }
   renderPlaybackTransport();
 }
@@ -277,6 +279,7 @@ function togglePlayback(recording, button) {
   loadTransportWaveform(recording.path);
   openMarkers(recording.path);
   openClicks(recording.path);
+  openLoudness(recording.path);
   player.play().catch(error => {
     setStatus(error.message || "Playback failed", true);
     stopPlayback(true);
@@ -496,6 +499,11 @@ export function initLibrary() {
     onError: message => setStatus(message, true),
     onInfo: message => setStatus(message),
     onRepaired: loadRecordings,
+  });
+  initLoudness({
+    player,
+    onError: message => setStatus(message, true),
+    onInfo: message => setStatus(message),
   });
   player.addEventListener("play", startPlayback);
   player.addEventListener("pause", finishPlayback);

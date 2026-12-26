@@ -402,6 +402,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Automatic track markers while recording
 - [x] Markers placed on what is heard, adjusted for the delay of the browser monitor
 - [ ] Gaps between tracks: give a track its own end, so a long pause is left out of the export (label regions already work, but only from Audacity)
+- [ ] Frequency over time in the live monitor: a scrolling spectrogram, with an optional 3D waterfall view of the same data
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration
@@ -411,6 +412,8 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
   - [ ] Crackle and long scratches, and better detection of quiet clicks
   - [ ] Hum removal and repair of clipped peaks
   - [ ] Bring back a file cleaned in another program as a linked copy
+  - [ ] Off-centre pressings: detect the pitch swing that returns every turn, and correct it
+- [ ] For later consideration: photos or video of the record from above, kept with the recording, to help identify damage and other imperfections (see [AUDIO_RESTORATION.md](AUDIO_RESTORATION.md))
 
 ## License
 

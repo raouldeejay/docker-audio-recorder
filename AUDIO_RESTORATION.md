@@ -89,10 +89,50 @@ loop, and fixing the wiring is better.
 FFmpeg `adeclip` rebuilds clipped peaks from the surrounding audio. This is a guess at what
 was lost; recording at a lower level is better.
 
+### Off-centre pressings
+
+When the hole is not in the middle of the groove spiral, the pitch rises and falls once per
+turn: 0.556 Hz at 33⅓ rpm, 0.75 Hz at 45 rpm. The deviation is roughly the offset divided by
+the groove radius, so it grows towards the label:
+
+| Offset | Outer groove (146 mm) | Inner groove (60 mm) |
+|---|---|---|
+| 0.2 mm | ±0.14% (2 cents) | ±0.33% (6 cents) |
+| 0.5 mm | ±0.34% (6 cents) | ±0.83% (14 cents) |
+| 1.0 mm | ±0.68% (12 cents) | ±1.67% (29 cents) |
+
+- **Detection:** follow the pitch of steady tones over time and look for a swing at exactly the
+  rotation rate, with a stable phase and a depth that grows as expected. Vibrato and turntable
+  wow have other rates or no fixed phase. Percussive music without steady tones may give no
+  usable result, so report how certain it is.
+- **Correction:** resample with a smoothly varying speed that cancels the fitted swing. Fit
+  one offset and phase for the whole side instead of following the measured pitch, which would
+  also flatten the music. This changes every sample and shifts marker and click positions
+  slightly, so it belongs in a copy, after click repair, with those positions mapped along.
+- **At the source:** re-centring the record on the platter before recording is better.
+- A warped record also changes pitch, sometimes twice per turn or irregularly. Treat it separately.
+
 ### External tools
 
 - [Gtk Wave Cleaner](https://github.com/audioquality/gwc): declick and denoise for vinyl, desktop program, GPL.
 - iZotope RX and similar: export, clean elsewhere, and bring the result back as a linked copy.
+
+## Photos or video from above
+
+For later consideration: pictures of the record, kept as sidecars of the recording.
+
+- **Documentation** is the simple first step: add photos to a recording and view them in the Library.
+- **Linking damage to sound:** the time of a click modulo 1.8 s (33⅓ rpm) or 1.333 s (45 rpm)
+  gives its angle on the record. Its radius follows roughly from the track positions, which are
+  visible as bands. A scratch in the photo could then point to a range of clicks to look for,
+  and the reverse. This needs one reference: a click that can be recognised in the picture, or
+  video that shows the turntable at a known moment in the recording.
+- **Off-centre pressings:** video from a fixed camera shows the grooves or the tonearm swinging
+  once per turn, which could confirm the offset measured in the audio.
+- **Limits:** light at a low angle shows scratches best, and reflections and dust look similar.
+  Visible marks are often inaudible, so a picture may suggest where to look but must never
+  add clicks to the repair list by itself.
+- Image analysis would need a new dependency. Never process images during a recording.
 
 ## A compiled engine for the Pi 4
 

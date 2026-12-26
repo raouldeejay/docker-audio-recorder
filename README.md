@@ -160,6 +160,17 @@ reaction time, and counts recorded audio, so it fits the file exactly. **Undo la
 removes the latest marker. Every marker is saved at once in the same label file, and
 can be moved in the Library afterwards.
 
+If you listen through the browser monitor, you hear the record late. The page measures
+that delay for the stream it is playing and moves the marker back by the same amount;
+the current delay is shown next to the option to switch this off. Switch it off if you
+listen to the turntable directly while the monitor is playing.
+
+**Mark tracks automatically while recording** marks the start of the music and every
+clear gap. A marker appears about 10 seconds into the next track, because the app first
+checks that the music really continues. Markers you set yourself take priority, and with
+a Discogs side or release it never adds more markers than there are tracks. Tracks that
+run into each other have no gap to find.
+
 ### Click detection
 
 Open **Clicks** under the Library player to find clicks and pops. Detection
@@ -356,7 +367,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
 - [x] Waveform display of the live input and finished recordings
 - [x] Live loudness radar (EBU R128) with vertical peak, RMS, and VU meters
-- [ ] Phase scope display (stereo correlation / goniometer) in the live monitor
+- [x] Phase scope display (stereo correlation / goniometer) in the live monitor
 - [x] Export tracks from markers, keeping the original recording
 - [x] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list
 - [x] Click repair of identified clicks only, into a separate copy; all other samples stay identical
@@ -376,10 +387,17 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Show releases from your Discogs collection and inventory first in search results, marked with an icon
 - [x] Link to the Discogs release in file tags and the Library
 - [x] Rip details in metadata and file tags: who made the rip, the gear used (turntable, cartridge, preamp, interface), and notes, from reusable presets and together with the processing history
+- [x] Automatic track markers while recording
+- [x] Markers placed on what is heard, adjusted for the delay of the browser monitor
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration
-- [ ] Advanced audio filters and effects
+- [ ] For later consideration: optional restoration, always in a copy (see [AUDIO_RESTORATION.md](AUDIO_RESTORATION.md))
+  - [ ] Rumble filter (high-pass, off by default)
+  - [ ] Surface noise and hiss reduction with a noise profile from the lead-in
+  - [ ] Crackle and long scratches, and better detection of quiet clicks
+  - [ ] Hum removal and repair of clipped peaks
+  - [ ] Bring back a file cleaned in another program as a linked copy
 
 ## License
 

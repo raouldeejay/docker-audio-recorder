@@ -31,19 +31,33 @@ PRE_ROLL = 0.2  # start tracks slightly before the music
 TYPICAL_PAUSE = 2.0  # listed lengths leave out the pause
 
 
-def measure_levels(path):
-    """Return the level in dB for every HOP, ignoring rumble."""
+# While recording
+CHECK_SECONDS = 5
+LIVE_WINDOW = 120.0  # keeps every check equally cheap
+CONFIRM_SECONDS = 10.0  # music after a gap, so a pause within a track is judged fairly
+CONFIRM_START = 15.0
+LATEST_CONFIRM = 60.0  # the recording may begin in the middle of music
+
+
+def level_command(source, live=False):
+    """Print the level for every HOP, ignoring rumble."""
     filters = (
         f"highpass=f=200,highpass=f=200,aresample={RATE},asetnsamples=n={int(RATE * HOP)}:p=0,"
         "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,"
-        "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=-"
+        "ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:"
+        + ("file='pipe\\:1':direct=1" if live else "file=-")
     )
+    return [
+        "ffmpeg", *([] if live else ["-nostdin"]), "-v", "error", *source, "-map", "0:a:0",
+        "-ac", "1", "-af", filters, "-f", "null", "/dev/null",
+    ]
+
+
+def measure_levels(path):
+    """Return the level in dB for every HOP, ignoring rumble."""
     try:
         result = subprocess.run(
-            [
-                "ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
-                "-ac", "1", "-af", filters, "-f", "null", "/dev/null",
-            ],
+            level_command(["-i", str(path)]),
             capture_output=True, text=True, timeout=1800, check=True,
         )
     except (OSError, subprocess.SubprocessError) as e:
@@ -83,6 +97,47 @@ def find_gaps(levels):
             run_start, run_end, depth = found
             gaps.append({"start": run_start * HOP, "end": run_end * HOP, "depth": depth})
     return first * HOP, gaps
+
+
+class LiveGaps:
+    """Find track starts in levels that are still coming in.
+
+    Each start is reported once, after enough music has followed to be sure.
+    """
+
+    def __init__(self, from_start=True):
+        self._levels = []
+        self._dropped = 0  # levels before the ones that are kept
+        self._last = None if from_start else 0.0
+
+    def add(self, level):
+        """Take the next level; return new track starts in seconds."""
+        self._levels.append(level)
+        now = self._dropped + len(self._levels)
+        return self._check(now * HOP) if now % round(CHECK_SECONDS / HOP) == 0 else []
+
+    def _check(self, now):
+        if self._last is None:
+            start, _ = find_gaps(self._levels)
+            confirmed = start > 0 and now - start >= CONFIRM_START
+            if now < 20 or not (confirmed or now >= LATEST_CONFIRM):
+                return []
+            self._last = max(0.0, start - PRE_ROLL)
+            return [self._last]
+        extra = len(self._levels) - round(LIVE_WINDOW / HOP)
+        if extra > 0:
+            del self._levels[:extra]
+            self._dropped += extra
+        offset = self._dropped * HOP
+        _, gaps = find_gaps(self._levels)
+        gaps = [{**gap, "start": gap["start"] + offset, "end": gap["end"] + offset} for gap in gaps]
+        found = [
+            _track_start(gap) for gap in _clear_gaps(gaps, self._last, float("inf"))
+            if now - gap["end"] >= CONFIRM_SECONDS
+        ]
+        if found:
+            self._last = found[-1]
+        return found
 
 
 def confirm_start(levels, tracks, music_start, gaps):

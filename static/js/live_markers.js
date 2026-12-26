@@ -1,6 +1,7 @@
-import { element, request } from "./rip.js?v=live-markers-1";
+import { element, request } from "./rip.js?v=phase-1";
 
 const ENDPOINT = "/api/recording/markers";
+const AUTO_ENDPOINT = "/api/recording/auto-markers";
 const REFRESH_MS = 3000; // other devices can add markers too
 
 const panel = document.getElementById("liveMarkers");
@@ -8,6 +9,11 @@ const markButton = document.getElementById("liveMark");
 const skipButton = document.getElementById("liveMarkSkip");
 const undoButton = document.getElementById("liveMarkUndo");
 const list = document.getElementById("liveMarkList");
+const delayField = document.getElementById("liveMarkDelayField");
+const delayBox = document.getElementById("liveMarkDelay");
+const delayText = document.getElementById("liveMarkDelayText");
+const autoBox = document.getElementById("autoMarkers");
+const autoStatus = document.getElementById("autoMarkersStatus");
 const status = document.getElementById("liveMarkStatus");
 
 let recording = false;
@@ -46,9 +52,25 @@ function say(message, isError = false) {
   status.classList.toggle("is-error", isError);
 }
 
+// What this page is playing right now, so the server can place a marker on what is heard.
+function listening() {
+  return (delayBox.checked && window.monitorPosition?.()) || {};
+}
+
+function renderDelay(delay) {
+  const playing = Boolean(window.isMonitorActive?.());
+  delayField.hidden = !playing;
+  delayText.textContent = !delayBox.checked || delay === null
+    ? "Adjust markers for the delay of this monitor"
+    : `Adjust markers for the delay of this monitor (${delay.toFixed(1)} s)`;
+}
+
 function apply(answer) {
   if (answer.next !== next) skipped = 0;
   ({ markers, tracks, next } = answer);
+  renderDelay(answer.monitor_delay);
+  autoStatus.textContent = answer.auto_problem || "";
+  autoStatus.hidden = !answer.auto_problem;
   render();
 }
 
@@ -71,14 +93,15 @@ async function change(method, body, describe) {
 }
 
 function mark() {
-  change("POST", { label: nextTrack()?.title || "" }, ({ marker }) => `Marked at ${formatTime(marker.start)}.`);
+  // Read the position first: everything after this takes time.
+  change("POST", { ...listening(), label: nextTrack()?.title || "" }, ({ marker }) => `Marked at ${formatTime(marker.start)}.`);
 }
 
 async function refresh() {
   const asked = version;
   refreshedAt = performance.now();
   try {
-    const answer = await request(ENDPOINT);
+    const answer = await request(`${ENDPOINT}?${new URLSearchParams(listening())}`);
     if (asked === version && recording) apply(answer);
   } catch { /* the next refresh tries again */ }
 }
@@ -112,7 +135,28 @@ function drawOn(canvas, duration) {
   });
 }
 
+async function initAutoMarkers() {
+  autoBox.addEventListener("change", async () => {
+    autoBox.disabled = true;
+    try {
+      ({ enabled: autoBox.checked } = await request(AUTO_ENDPOINT, "POST", { enabled: autoBox.checked }));
+      autoStatus.hidden = true;
+    } catch (error) {
+      autoBox.checked = !autoBox.checked;
+      autoStatus.textContent = error.message;
+      autoStatus.hidden = false;
+    } finally {
+      autoBox.disabled = false;
+    }
+  });
+  try {
+    ({ enabled: autoBox.checked } = await request(AUTO_ENDPOINT));
+  } catch { /* stays off until it is changed */ }
+}
+
 export function initLiveMarkers() {
+  delayBox.addEventListener("change", refresh);
+  initAutoMarkers();
   markButton.addEventListener("click", mark);
   skipButton.addEventListener("click", () => {
     skipped += 1;

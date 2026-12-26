@@ -1,4 +1,4 @@
-import { drawWaveform } from "./waveform.js?v=live-markers-1";
+import { drawWaveform } from "./waveform.js?v=phase-1";
 
 const VIEW_SECONDS = 0.06;
 const LISTEN_MARGIN = 1;

@@ -34,13 +34,15 @@ from audio_recorder.recording import (
     resolve_recording_path,
 )
 from audio_recorder.discogs import DiscogsClient
-from audio_recorder.live_meter import FLOOR, LiveMeter
+from audio_recorder.auto_markers import AutoMarker
+from audio_recorder.live_meter import FLOOR, LiveMeter, scope_points
+from audio_recorder.monitor_position import StreamPosition
 from audio_recorder.loudness import measure_loudness
 from audio_recorder.repair import repair_copy
 from audio_recorder.clicks import detect_all_clicks, detect_clicks, find_heard_click, find_scratches
 from audio_recorder.gain import find_clipping, write_gain_copy
 from audio_recorder.tags import file_tags, write_tags
-from audio_recorder.gaps import HOP, confirm_start, find_gaps, suggest_tracks
+from audio_recorder.gaps import HOP, LiveGaps, confirm_start, find_gaps, suggest_tracks
 from audio_recorder.markers import format_labels, normalize_markers, parse_labels
 from audio_recorder.splitting import plan_sections, plan_tracks
 from audio_recorder.waveform import PeakAccumulator, downsample_points
@@ -846,6 +848,22 @@ class LiveMeterTests(unittest.TestCase):
         self.assertAlmostEqual(state["true_peak"], -23, delta=0.1)
         self.assertEqual(meter.history()["session"], state["session"])
 
+    def test_correlation_and_scope_show_the_phase(self):
+        for left, right, expected in ((0.1, 0.05, 1), (0.1, -0.1, -1), (0.1, 0, None)):
+            with self.subTest(right=right):
+                state, _ = self._measure(
+                    self._tone(24, 1, left, right), 24,
+                    lambda s: s["rms"][0] > -23.2 and s["peak"][0] > -20.1 and s["scope"],
+                )
+                self.assertEqual(state["correlation"], expected)
+                points = list(zip(state["scope"][::2], state["scope"][1::2]))
+                self.assertGreater(max(abs(l) for l, _ in points), 100)
+                self.assertTrue(all(abs(r - l * right / left) <= 2 for l, r in points))
+        for depth in (8, 16, 24, 32):
+            [point] = scope_points(self._tone(depth, 1, 0.5, -0.5)[12 * 2 * depth // 8:][:2 * depth // 8], 48000, depth, 2)
+            self.assertAlmostEqual(point[0], 2000, delta=20)
+            self.assertAlmostEqual(point[1], -2000, delta=20)
+
     def test_silence_and_mono_input(self):
         state, _ = self._measure(bytes(48000 * 3), 24, lambda s: s["points"] >= 1, channels=1)
         self.assertEqual(state["peak"], [FLOOR, FLOOR])
@@ -1151,6 +1169,57 @@ class GapTests(unittest.TestCase):
         self.assertAlmostEqual(music_start, 6, delta=0.3)
         starts = [track["start"] for track in suggest_tracks([], music_start, gaps, 154)]
         self.assertEqual([round(start) for start in starts], [6, 89])
+
+    def test_live_gaps_match_the_finished_recording(self):
+        levels = self._levels((6, -70), (90, -20), (3, -62), (200, -22), (3, -60), (60, -20), (30, -70))
+        music_start, gaps = find_gaps(levels)
+        expected = [t["start"] for t in suggest_tracks([], music_start, gaps, len(levels) * HOP)]
+
+        live, found, reported = LiveGaps(), [], []
+        for index, level in enumerate(levels):
+            for start in live.add(level):
+                found.append(start)
+                reported.append((index + 1) * HOP)
+
+        self.assertEqual(len(found), 3)
+        for start, other in zip(found, expected):
+            self.assertAlmostEqual(start, other, delta=0.3)
+        self.assertTrue(all(at - start <= 21 for start, at in zip(found, reported)))
+        # Switched on halfway: only gaps from then on, not a start.
+        late = LiveGaps(from_start=False)
+        found = [start for level in levels[round(50 / HOP):] for start in late.add(level)]
+        self.assertEqual([round(start + 50) for start in found], [round(s) for s in expected[1:]])
+
+    def test_auto_marker_measures_pcm_and_stops_when_audio_is_missing(self):
+        def tone(seconds, level):
+            peak = 32767 * 10 ** (level / 20)
+            cycle = array("h", (round(peak * math.sin(math.pi * n / 4)) for n in range(8)))
+            return cycle.tobytes() * round(seconds * 1000)
+
+        pcm = tone(4, -66) + tone(40, -12) + tone(3, -66) + tone(40, -12)
+        for missing in (False, True):
+            chunks = [(at / 16000 + 100 * (missing and at > 0), pcm[at:at + 16000])
+                      for at in range(0, len(pcm), 16000)]
+            found, closed, log = [], [], []
+            running = [True]
+            marker = AutoMarker(
+                8000, 16, 1, lambda: chunks.pop(0) if chunks else None, lambda: running[0],
+                found.append, lambda: closed.append(True), log.append,
+            )
+            marker.start()
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and marker.is_alive() and len(found) < 2:
+                time.sleep(0.05)
+            running[0] = False
+            marker.join(10)
+            self.assertEqual(closed, [True])
+            if missing:
+                self.assertIn("recording continues", marker.problem)
+                self.assertEqual(found, [])
+            else:
+                self.assertIsNone(marker.problem, log)
+                self.assertAlmostEqual(found[0], 4, delta=0.4)
+                self.assertAlmostEqual(found[1], 47, delta=0.4)
 
     def test_recording_may_start_in_the_music(self):
         self.assertEqual(find_gaps(self._levels((60, -20), (5, -70)))[0], 0)
@@ -2104,6 +2173,56 @@ class RecordingLibraryApiTests(unittest.TestCase):
             with patch("app._write_text_atomically", side_effect=OSError("disk full")):
                 self.assertEqual(mark(960000, "Two").status_code, 500)
             self.assertTrue(recorder_app._recording_active())
+
+    def test_marker_follows_what_the_monitor_plays(self):
+        url = "/api/recording/markers"
+        path = Path(self.root.name, "side.aiff")
+        recorder_app.wav_recorder = SimpleNamespace(path=str(path))
+        recorder_app.is_recording = True
+        recorded = PeakAccumulator(48000, 16, 2)
+        recorded.total_frames = 480000  # 10 s
+        stream = StreamPosition(48000, lead=2048)
+        stream.add(960000, 48000)
+        stream.add(1008000, 48000)
+        stream.add(1152000, 480000)  # 2 s were dropped before this
+        with patch.object(recorder_app, "recording_waveform", recorded), \
+                patch.object(recorder_app, "recording_first_frame", 912000), \
+                patch.dict(recorder_app.monitor_positions, {"a": stream}):
+            heard = 2048 / 48000 + 3.5  # 1.5 s after the drop
+            answer = self.client.get(f"{url}?monitor=a&heard={heard}").json
+            self.assertEqual(answer["monitor_delay"], 3.5)
+            body = {"label": "", "monitor": "a", "heard": heard}
+            self.assertAlmostEqual(self.client.post(url, json=body).json["marker"]["start"], 6, delta=0.001)
+            # Unknown streams and impossible positions count as listening directly.
+            for monitor, at in (("b", 1), ("a", 900), ("a", "x"), ("a", None), (["a"], 1)):
+                answer = self.client.post(url, json={"monitor": monitor, "heard": at}).json
+                self.assertEqual(answer.get("marker", {"start": 9.5})["start"], 9.5)
+
+    def test_automatic_markers_yield_to_hand_set_ones(self):
+        path = Path(self.root.name, "side.aiff")
+        labels = Path(f"{path}.labels.txt")
+        Path(f"{path}.json").write_text(json.dumps({"discogs": {
+            "release_id": 5, "mode": "side", "side": "A",
+            "tracks": [{"position": "A1", "title": "One"}, {"position": "A2", "title": "Two"}],
+        }}))
+        recorder_app.wav_recorder = SimpleNamespace(path=str(path))
+        active = recorder_app._active_recording_path()
+        labels.write_text("5.000000\t5.000000\tOne\n")
+        for start in (12, 200, 500):  # near a marker, a gap, and after the last track
+            recorder_app._add_auto_marker(active, start)
+        recorder_app._add_auto_marker(Path("other.aiff"), 100)
+        self.assertEqual(labels.read_text(), "5.000000\t5.000000\tOne\n200.000000\t200.000000\tTwo\n")
+
+        url = "/api/recording/auto-markers"
+        self.assertFalse(self.client.get(url).json["enabled"])
+        self.assertEqual(self.client.post(url, json={"enabled": "yes"}).status_code, 400)
+        with patch("app._start_auto_marker") as start, patch.object(recorder_app, "auto_marker", None):
+            start.return_value.recording = active
+            self.assertTrue(self.client.post(url, json={"enabled": True}).json["enabled"])
+            start.assert_called_once_with(active)
+            self.client.post(url, json={"enabled": False})
+            start.return_value.stop.assert_called_once()
+        self.assertFalse(self.client.get(url).json["enabled"])
 
     def test_status_reports_recording_start_timestamp(self):
         recorder_app.wav_recorder = SimpleNamespace(path="recording.aiff")

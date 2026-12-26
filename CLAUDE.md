@@ -51,7 +51,7 @@ arecord → _capture_reader_loop → capture_byte_queue → _audio_router_loop
 - The recording path uses unbounded queues and must never drop data. Monitor paths use bounded deques that drop old chunks.
 - The reader thread only drains the pipe. Slow work there causes ALSA overruns, which are audible in recordings.
 - The router thread also feeds the recorder, so keep work in it far below real time (no per-sample Python loops): a backlog there is lost when recording stops. Monitor fan-out errors are caught there so they cannot stop recording.
-- The router realigns chunks to whole frames, which matters for packed 24-bit PCM (`S24_3LE`). Each chunk travels with the `arecord` process that captured it, because the format globals can already describe the next process.
+- The router realigns chunks to whole frames, which matters for packed 24-bit PCM (`S24_3LE`). It counts every captured frame, and monitor queues hold `(captured frame, PCM)`, so a position in any stream can be traced back to the recording. Each chunk travels with the `arecord` process that captured it, because the format globals can already describe the next process.
 - A write error stops the recording and is reported as `recording_error` in `/api/status`.
 
 `LiveMeter` (`audio_recorder/live_meter.py`) runs FFmpeg at low priority on its own bounded queue, only while a page is watching or a recording runs, and restarts at the start of a recording so the figures describe that recording. `/api/levels` streams every meter value in one SSE connection; `static/js/meters.js` draws them. The radar history keeps the whole session by merging neighbouring points; `LiveMeter._add_point` and `addPoint` in `meters.js` must stay identical. Keep level calculations out of the router.
@@ -78,7 +78,9 @@ The filesystem is the only store; there is no database. Each recording can have 
 - `<recording>.loudness.json`: EBU R128 measurement, ignored when the file size or modification time no longer matches.
 - `<recording>.clicks.txt`: detected clicks in the same label format, labelled `auto <dB>`, `confirmed <dB>`, or `manual <dB>`, plus ` 33rpm` or ` 45rpm` when the click returns every turn of the record. A new scan replaces only the `auto` ones.
 
-`/api/recording/markers` writes the label file of the active recording; `/api/recordings/markers` refuses it. Live positions come from the frames in `recording_waveform`, never from wall time.
+`/api/recording/markers` writes the label file of the active recording; `/api/recordings/markers` refuses it. Live positions come from the frames in `recording_waveform`, never from wall time. When the page plays a monitor, it sends how much of that stream was heard and `StreamPosition` (`audio_recorder/monitor_position.py`) maps it back, so network and buffer delay need no estimate.
+
+`AutoMarker` (`audio_recorder/auto_markers.py`) marks tracks during a recording with `LiveGaps` on its own queue and FFmpeg process. It stops when audio was missed, because later positions would be wrong. Its on/off setting is in `.recorder-settings.json` in the recordings root.
 
 Click detection (`audio_recorder/clicks.py`) only locates clicks; repair (`audio_recorder/repair.py`) must never touch samples outside the listed regions, and never writes to the source recording. Unconfirmed `auto` clicks are repaired only when they repeat every turn (`_repairable`). It works on 1 ms block peaks because pure Python cannot visit every sample of a side on a Pi. When changing `find_scratches`, compare 1.8 s and 1.333 s with unrelated intervals on real recordings: four beats at 133 or 180 BPM last exactly one turn.
 

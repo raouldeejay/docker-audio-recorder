@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=live-markers-1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=phase-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -518,6 +518,18 @@
             <div id="meterDbuFigure" hidden><dt>Level</dt><dd id="meterDbu">−∞</dd></div>
         </dl>
         <p id="meterStatus" class="filename-template-preview"></p>
+        <details id="phasePanel" class="marker-panel" open>
+            <summary>Phase scope</summary>
+            <div class="phase">
+                <canvas id="phaseScope" class="phase-scope" role="img"
+                        aria-label="Phase scope: mono is a vertical line, out of phase is a horizontal one"></canvas>
+                <dl class="meter-figures">
+                    <div><dt>Correlation</dt><dd id="phaseCorrelation">−</dd></div>
+                    <div><dt>Louder channel</dt><dd id="phaseBalance">−</dd></div>
+                </dl>
+            </div>
+            <p id="phaseStatus" class="filename-template-preview"></p>
+        </details>
         <details class="marker-panel">
             <summary>Meter settings</summary>
             <div class="meter-settings">
@@ -582,9 +594,18 @@
                 <button id="liveMarkSkip" type="button">Skip this track</button>
                 <button id="liveMarkUndo" type="button">Undo last</button>
             </div>
+            <label id="liveMarkDelayField" class="live-markers__option" hidden>
+                <input id="liveMarkDelay" type="checkbox" checked>
+                <span id="liveMarkDelayText">Adjust markers for the delay of this monitor</span>
+            </label>
             <p id="liveMarkStatus" class="rip-status" role="status"></p>
             <ol id="liveMarkList" class="live-markers__list" aria-label="Markers in this recording"></ol>
         </div>
+        <label class="live-markers__option">
+            <input id="autoMarkers" type="checkbox">
+            <span>Mark tracks automatically while recording</span>
+        </label>
+        <p id="autoMarkersStatus" class="rip-status is-error" role="status" hidden></p>
         <div class="recording-setup">
             <input id="filenameTemplate" type="hidden" value="manual">
             <input id="filenameMode" type="hidden" value="manual">
@@ -924,6 +945,7 @@ let currentQuality = 'high';
 let currentStreamUrl = null;
 let streamAbortController = null;
 let sinkMonitorOn = false;
+let monitorId = null;
 let pcmPlayer = null; // Web Audio lossless PCM (Safari/iOS cannot play live WAV)
 let recordingActive = false;
 let recordingActionPending = false;
@@ -1084,17 +1106,19 @@ class PcmRing {
         this.headroom = headroomFrames;
         this.underruns = 0;
         this.dropped = 0;
+        this.position = 0; // frames of the stream that were played or skipped
     }
     push(planar) {
         let n = planar[0].length;
         let start = 0;
         const limit = this.target + this.headroom;
-        if (n > limit) { start = n - limit; n = limit; }
+        if (n > limit) { start = n - limit; n = limit; this.position += start; }
         if (this.fill + n > limit) {
             const drop = Math.min(this.fill, this.fill + n - this.target);
             this.r = (this.r + drop) % this.cap;
             this.fill -= drop;
             this.dropped += drop;
+            this.position += drop;
         }
         for (let c = 0; c < this.ch; c++) {
             const src = planar[Math.min(c, planar.length - 1)];
@@ -1130,6 +1154,7 @@ class PcmRing {
         }
         this.r = (this.r + take) % this.cap;
         this.fill -= take;
+        this.position += take;
         if (take < n) {
             this.primed = false;
             this.underruns++;
@@ -1146,12 +1171,19 @@ registerProcessor("pcm-ring", class extends AudioWorkletProcessor {
         const p = options.processorOptions;
         this.ring = new PcmRing(p.channels, p.cap, p.target, p.maxTarget, p.headroom);
         this.ticks = 0;
+        this.jumps = 0;
         this.port.onmessage = (e) => this.ring.push(e.data);
     }
     process(inputs, outputs) {
         this.ring.pull(outputs[0]);
-        if (++this.ticks % 150 === 0) {
-            this.port.postMessage({ fill: this.ring.fill, underruns: this.ring.underruns, dropped: this.ring.dropped });
+        // Also after every gap or skip: the position then no longer follows the clock.
+        const jumps = this.ring.underruns + this.ring.dropped;
+        if (++this.ticks % 150 === 0 || jumps !== this.jumps) {
+            this.jumps = jumps;
+            this.port.postMessage({
+                fill: this.ring.fill, underruns: this.ring.underruns, dropped: this.ring.dropped,
+                position: this.ring.position, playing: this.ring.primed, time: currentTime + outputs[0][0].length / sampleRate,
+            });
         }
         return true;
     }
@@ -1169,6 +1201,15 @@ async function createPcmSink(ctx, channels, rate, onStats) {
         headroom: Math.ceil(rate * 0.8),
     };
 
+    // Seconds of the stream that left the speakers, given the last known position.
+    const heard = ({ position, playing, time }) => {
+        const audible = ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0);
+        // While the buffer refills, the last sound that was heard still counts.
+        const seconds = position / rate + (playing ? Math.min(1, audible - time) : 0);
+        return position > 0 && seconds >= 0 ? seconds : null;
+    };
+    let last = { position: 0, playing: false, time: 0 };
+
     if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
         const url = URL.createObjectURL(new Blob([PCM_WORKLET_SRC], { type: "application/javascript" }));
         try {
@@ -1182,10 +1223,14 @@ async function createPcmSink(ctx, channels, rate, onStats) {
             outputChannelCount: [channels],
             processorOptions: params,
         });
-        node.port.onmessage = (e) => onStats(e.data.fill / rate, e.data.underruns, e.data.dropped);
+        node.port.onmessage = (e) => {
+            last = e.data;
+            onStats(e.data.fill / rate, e.data.underruns, e.data.dropped);
+        };
         node.connect(ctx.destination);
         return {
             kind: "worklet",
+            heard: () => heard(last),
             push: (planar) => node.port.postMessage(planar, planar.map(a => a.buffer)),
             close: () => { try { node.disconnect(); node.port.close(); } catch (e) {} },
         };
@@ -1199,11 +1244,16 @@ async function createPcmSink(ctx, channels, rate, onStats) {
         const out = [];
         for (let c = 0; c < channels; c++) out.push(ev.outputBuffer.getChannelData(c));
         ring.pull(out);
+        last = {
+            position: ring.position, playing: ring.primed,
+            time: (ev.playbackTime || ctx.currentTime) + ev.outputBuffer.length / rate,
+        };
         if (++ticks % 25 === 0) onStats(ring.fill / rate, ring.underruns, ring.dropped);
     };
     node.connect(ctx.destination);
     return {
         kind: "script",
+        heard: () => heard(last),
         push: (planar) => ring.push(planar),
         close: () => { try { node.disconnect(); node.onaudioprocess = null; } catch (e) {} },
     };
@@ -2311,7 +2361,9 @@ function switchQuality(quality) {
 
     const samplerate = document.getElementById("samplerate").value;
     const bitdepth = document.getElementById("bitdepth").value;
-    const qs = `samplerate=${samplerate}&bitdepth=${bitdepth}&t=${Date.now()}`;
+    // Also identifies the stream, so markers can be placed on what is heard here.
+    monitorId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const qs = `samplerate=${samplerate}&bitdepth=${bitdepth}&monitor=${monitorId}`;
     const endpoint = quality === "high" ? `/stream.wav?${qs}` : `/low_stream.aac?${qs}`;
     const player = document.getElementById("audioPlayer");
     const statusText = document.getElementById("streamStatusText");
@@ -2374,6 +2426,14 @@ function stopStream() {
     currentStreamUrl = null;
     updateStreamStatus(false, null);
 }
+
+/** Which stream this page plays and how far it got, or null when that is unknown. */
+window.monitorPosition = () => {
+    if (!currentStreamUrl) return null;
+    const audio = document.getElementById("audioPlayer");
+    const heard = pcmPlayer ? pcmPlayer.sink?.heard() : (audio.paused ? null : audio.currentTime);
+    return heard ? { monitor: monitorId, heard } : null;
+};
 
 window.suspendMonitorForLibraryPlayback = () => {
     if (!currentStreamUrl) return null;

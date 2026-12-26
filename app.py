@@ -39,6 +39,7 @@ from audio_recorder.hardware import (
     parse_input_source,
     read_capture_hwcaps,
 )
+from audio_recorder.auto_markers import AutoMarker
 from audio_recorder.discogs import DiscogsClient, DiscogsError
 from audio_recorder.clicks import (
     MAX_CLICKS,
@@ -52,6 +53,7 @@ from audio_recorder.gaps import confirm_start, find_gaps, measure_levels, sugges
 from audio_recorder.live_meter import LiveMeter
 from audio_recorder.loudness import measure_loudness
 from audio_recorder.markers import format_labels, next_track, normalize_markers, parse_labels
+from audio_recorder.monitor_position import StreamPosition
 from audio_recorder.repair import repair_copy, write_preview
 from audio_recorder.rip import (
     PRESETS_FILENAME,
@@ -263,6 +265,8 @@ waveform_lock = threading.Lock()
 MAXIMIZED_PEAK = -1.0  # dBTP; leaves room for lossy encoding and converters
 live_waveform = None
 recording_waveform = None
+captured_frames = 0  # counted by the router since the app started
+recording_first_frame = None  # captured_frames at the start of the recording
 # Enough for the recording view at any width; keeps polling cheap on long sides.
 RECORDING_WAVEFORM_MAX_POINTS = 1200
 WAVEFORM_DETAIL_POINTS = 1200
@@ -279,9 +283,9 @@ def _log(msg):
         recorder_log.pop(0)
 
 
-def _register_monitor_listener():
-    """Create a private PCM queue for one HTTP stream client."""
-    bucket = deque(maxlen=MONITOR_QUEUE_MAXLEN)
+def _register_monitor_listener(maxlen=MONITOR_QUEUE_MAXLEN):
+    """Create a private queue of (captured frame, PCM) for one listener."""
+    bucket = deque(maxlen=maxlen)
     with monitor_listeners_lock:
         monitor_listeners.append(bucket)
         n = len(monitor_listeners)
@@ -567,6 +571,7 @@ def _capture_reader_loop():
 
 def _audio_router_loop():
     """Align frames; recording prioritized, monitors best-effort."""
+    global captured_frames, recording_first_frame
     current = None
     leftover = b""  # bytes of a frame that continues in the next read
 
@@ -603,11 +608,15 @@ def _audio_router_loop():
                 _log(f"Recorder queue error: {e}")
 
         with waveform_lock:
+            position = captured_frames
+            captured_frames += len(chunk) // fb
             if live_waveform is not None:
                 live_waveform.add(chunk)
             # Only what reaches the file, so waveform and timer match the recording.
             if recorded and recording_waveform is not None:
                 recording_waveform.add(chunk)
+                if recording_first_frame is None:
+                    recording_first_frame = position
 
         # Monitor work is best-effort: nothing here may ever stop the router (and
         # with it the recorder feed).
@@ -619,7 +628,7 @@ def _audio_router_loop():
             with monitor_listeners_lock:
                 listeners = list(monitor_listeners)
             for bucket in listeners:
-                bucket.append(chunk)
+                bucket.append((position, chunk))
 
             live_meter.push(chunk)
         except Exception as e:
@@ -1496,7 +1505,7 @@ def start_recording(filename, file_format="aiff", tags=None):
     """Start PCM file recording from shared arecord (WAV or AIFF)."""
     global wav_recorder, samplerate, channels, is_recording, bitdepth, recording_started_at
     global record_write_queue, record_writer_thread, record_writer_stop, recording_waveform
-    global recording_error
+    global recording_error, recording_first_frame
 
     file_format = _normalize_file_format(file_format)
 
@@ -1537,9 +1546,11 @@ def start_recording(filename, file_format="aiff", tags=None):
     record_writer_thread.start()
     with waveform_lock:
         recording_waveform = PeakAccumulator(samplerate, bitdepth, channels)
+        recording_first_frame = None
 
     recording_error = None
     is_recording = True
+    _update_auto_marker()
     live_meter.reset()  # the figures then describe this recording
     recording_started_at = time.time()
     alsa_fmt, _ = get_audio_formats(bitdepth)
@@ -1944,7 +1955,24 @@ def _ensure_monitor_engine(req_rate=None, req_depth=None):
         init_continuous_audio_engine(rate, depth)
 
 
-def _aac_stream_generator(bitrate_k, req_rate=None, req_depth=None):
+monitor_positions = {}  # stream id chosen by the page → StreamPosition
+AAC_LEAD_FRAMES = 2048  # one frame of encoder delay and the silence that starts the stream
+
+
+def _track_monitor(stream_id, rate, lead=0):
+    """Remember what this stream has sent, so a page can tell what it plays."""
+    position = StreamPosition(rate, lead)
+    if stream_id:
+        monitor_positions[stream_id] = position
+    return position
+
+
+def _untrack_monitor(stream_id, position):
+    if monitor_positions.get(stream_id) is position:  # not a reconnected stream
+        del monitor_positions[stream_id]
+
+
+def _aac_stream_generator(bitrate_k, req_rate=None, req_depth=None, stream_id=None):
     """Live AAC-ADTS monitor from capture PCM.
 
     Each HTTP client gets its own PCM queue so multiple devices can listen at once.
@@ -1960,6 +1988,7 @@ def _aac_stream_generator(bitrate_k, req_rate=None, req_depth=None):
     _, ffmpeg_fmt = get_audio_formats(depth)
     bytes_per_frame = max(1, ch * (depth // 8))
     bucket = _register_monitor_listener()
+    position = _track_monitor(stream_id, rate, AAC_LEAD_FRAMES)
 
     # Low-latency live encode: skip probe/analyze, flush packets ASAP for mobile start.
     cmd = [
@@ -2007,11 +2036,12 @@ def _aac_stream_generator(bitrate_k, req_rate=None, req_depth=None):
             chunk = None
             if bucket:
                 try:
-                    chunk = bucket.popleft()
+                    captured, chunk = bucket.popleft()
                 except IndexError:
                     chunk = None
             if chunk:
                 idle = 0
+                position.add(captured, len(chunk) // bytes_per_frame)
                 try:
                     proc.stdin.write(chunk)
                     # Flush early packets so mobile gets ADTS quickly; then batch.
@@ -2046,6 +2076,7 @@ def _aac_stream_generator(bitrate_k, req_rate=None, req_depth=None):
     finally:
         stop.set()
         _unregister_monitor_listener(bucket)
+        _untrack_monitor(stream_id, position)
         try:
             proc.kill()
             proc.wait(timeout=2)
@@ -2067,7 +2098,7 @@ def _truncate_pcm_to_16(chunk, depth):
     return bytes(out)
 
 
-def _wav_stream_generator(req_rate=None, req_depth=None, out_16bit=False):
+def _wav_stream_generator(req_rate=None, req_depth=None, out_16bit=False, stream_id=None):
     """Live PCM WAV monitor — same capture bytes as recording (bit-perfect).
 
     out_16bit sends the top 16 bits instead (~1.5 Mbps stereo @48k): no codec
@@ -2081,18 +2112,20 @@ def _wav_stream_generator(req_rate=None, req_depth=None, out_16bit=False):
     ch = _active_channel_count()
     convert = out_16bit and depth in (24, 32)
     bucket = _register_monitor_listener()
-    yield _wav_header(rate, ch, 16 if convert else depth, data_bytes=0x7FFFF000)
+    position = _track_monitor(stream_id, rate)
     idle = 0
     try:
+        yield _wav_header(rate, ch, 16 if convert else depth, data_bytes=0x7FFFF000)
         while True:
             chunk = None
             if bucket:
                 try:
-                    chunk = bucket.popleft()
+                    captured, chunk = bucket.popleft()
                 except IndexError:
                     chunk = None
             if chunk:
                 idle = 0
+                position.add(captured, len(chunk) // (ch * depth // 8))
                 yield _truncate_pcm_to_16(chunk, depth) if convert else chunk
             else:
                 idle += 1
@@ -2102,6 +2135,7 @@ def _wav_stream_generator(req_rate=None, req_depth=None, out_16bit=False):
                 time.sleep(0.002 if idle < 50 else 0.01)
     finally:
         _unregister_monitor_listener(bucket)
+        _untrack_monitor(stream_id, position)
 
 
 @app.route("/stream.wav")
@@ -2112,7 +2146,7 @@ def stream_audio_wav():
     req_rate = request.args.get("samplerate", type=int)
     req_depth = request.args.get("bitdepth", type=int)
     return Response(
-        _wav_stream_generator(req_rate, req_depth),
+        _wav_stream_generator(req_rate, req_depth, stream_id=request.args.get("monitor")),
         mimetype="audio/wav",
         headers={
             "Cache-Control": "no-cache, no-store",
@@ -2152,7 +2186,7 @@ def low_bandwidth_stream():
     req_rate = request.args.get("samplerate", type=int)
     req_depth = request.args.get("bitdepth", type=int)
     return Response(
-        _aac_stream_generator(256, req_rate, req_depth),
+        _aac_stream_generator(256, req_rate, req_depth, request.args.get("monitor")),
         mimetype="audio/aac",
         headers={
             "Cache-Control": "no-cache, no-store",
@@ -2678,6 +2712,124 @@ def api_save_recording_markers():
 live_markers_lock = threading.Lock()
 LIVE_MARKER_REACTION_S = 0.5  # people press after they hear the music start
 LIVE_MARKER_MIN_DISTANCE_S = 1.0
+MAX_MONITOR_DELAY_S = 60.0
+AUTO_MARKER_DISTANCE_S = 10.0  # markers set by hand win
+AUTO_MARKER_QUEUE = 2000
+SETTINGS_FILENAME = ".recorder-settings.json"
+auto_marker = None
+
+
+def _heard_position(stream_id, seconds, elapsed):
+    """Return where in the recording a monitor is, or None if that is unknown."""
+    try:
+        stream = monitor_positions.get(stream_id)
+        captured = stream.captured_at(float(seconds)) if stream is not None else None
+    except (TypeError, ValueError):
+        return None
+    first = recording_first_frame
+    if captured is None or first is None:
+        return None
+    heard = (captured - first) / stream.rate
+    return min(heard, elapsed) if elapsed - MAX_MONITOR_DELAY_S < heard < elapsed + 1 else None
+
+
+def _auto_markers_enabled():
+    try:
+        settings = json.loads(
+            (_recordings_root_path() / SETTINGS_FILENAME).read_text(encoding="utf-8")
+        )
+        return settings.get("auto_markers") is True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, AttributeError) as e:
+        _log(f"Could not read {SETTINGS_FILENAME}: {e}")
+        return False
+
+
+def _update_auto_marker():
+    """Start or stop automatic markers for the active recording, as set by the user."""
+    global auto_marker
+    try:
+        with live_markers_lock:
+            recording = _active_recording_path()
+            current = auto_marker
+            running = current is not None and current.is_alive() and current.recording == recording
+            wanted = recording is not None and not RECORD_ONLY_MODE and _auto_markers_enabled()
+            if current is not None and not (wanted and running):
+                current.stop()
+                auto_marker = None
+            if wanted and not running:
+                auto_marker = _start_auto_marker(recording)
+    except Exception as e:
+        _log(f"Automatic markers could not start (recording unaffected): {e}")
+
+
+def _start_auto_marker(recording):
+    rate = samplerate
+    bucket = _register_monitor_listener(AUTO_MARKER_QUEUE)
+
+    def read():
+        while bucket:
+            first = recording_first_frame
+            if first is None:  # nothing was written yet
+                return None
+            position, pcm = bucket.popleft()
+            if position >= first:
+                return (position - first) / rate, pcm
+        return None
+
+    def active():
+        return _active_recording_path() == recording
+
+    marker = AutoMarker(
+        rate, bitdepth, channels, read, active,
+        lambda start: _add_auto_marker(recording, start),
+        lambda: _unregister_monitor_listener(bucket), _log,
+    )
+    marker.recording = recording
+    marker.start()
+    return marker
+
+
+def _add_auto_marker(recording, start):
+    """Save a detected track start, unless it was already marked by hand."""
+    with live_markers_lock:
+        if _active_recording_path() != recording:
+            return
+        markers = _read_recording_markers(recording)
+        tracks = _recording_tracks(recording)
+        if any(abs(marker["start"] - start) < AUTO_MARKER_DISTANCE_S for marker in markers):
+            return
+        following = next_track([m for m in markers if m["start"] < start], tracks)
+        if tracks and (following >= len(tracks) or len(markers) >= len(tracks)):
+            return  # the run-out, or a pause within the last track
+        label = tracks[following]["title"] if tracks else ""
+        markers = normalize_markers([*markers, {"start": start, "label": label}])
+        _write_text_atomically(_recording_labels_path(recording), format_labels(markers))
+
+
+def _recording_tracks(recording):
+    return _read_recording_metadata(recording).get("discogs", {}).get("tracks", [])
+
+
+@app.route("/api/recording/auto-markers", methods=["GET", "POST"])
+def api_auto_markers():
+    """Read or change whether track starts are marked automatically."""
+    if request.method == "GET":
+        return jsonify({"enabled": _auto_markers_enabled()})
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        return jsonify({"error": "Invalid request"}), 400
+    try:
+        _write_text_atomically(
+            _recordings_root_path() / SETTINGS_FILENAME,
+            json.dumps({"auto_markers": payload["enabled"]}) + "\n",
+        )
+    except OSError as e:
+        _log(f"Could not save {SETTINGS_FILENAME}: {e}")
+        return jsonify({"error": "The setting could not be saved"}), 500
+    _update_auto_marker()
+    return jsonify({"enabled": payload["enabled"]})
 
 
 @app.route("/api/recording/markers", methods=["GET", "POST", "DELETE"])
@@ -2690,6 +2842,10 @@ def api_live_markers():
     payload = {} if request.method == "GET" else request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"error": "Invalid request"}), 400
+    monitor = request.args if request.method == "GET" else payload
+    heard = None
+    if elapsed is not None and monitor.get("monitor"):
+        heard = _heard_position(monitor["monitor"], monitor.get("heard"), elapsed)
     try:
         with live_markers_lock:
             recording = _active_recording_path()
@@ -2697,7 +2853,8 @@ def api_live_markers():
                 return jsonify({"error": "No recording is running"}), 409
             markers, marker = _read_recording_markers(recording), None
             if request.method == "POST":
-                start = max(0.0, elapsed - LIVE_MARKER_REACTION_S)
+                now = elapsed if heard is None else heard
+                start = max(0.0, now - LIVE_MARKER_REACTION_S)
                 [marker] = normalize_markers([{"start": start, "label": payload.get("label", "")}])
                 if any(abs(m["start"] - start) < LIVE_MARKER_MIN_DISTANCE_S for m in markers):
                     return jsonify({"error": "There is already a marker here"}), 409
@@ -2713,7 +2870,8 @@ def api_live_markers():
                     _write_text_atomically(labels, format_labels(markers))
                 else:
                     labels.unlink(missing_ok=True)
-            tracks = _read_recording_metadata(recording).get("discogs", {}).get("tracks", [])
+            tracks = _recording_tracks(recording)
+            problem = auto_marker.problem if auto_marker is not None else None
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except OSError as e:
@@ -2724,6 +2882,8 @@ def api_live_markers():
         "markers": markers,
         "tracks": [{"position": t.get("position", ""), "title": t["title"]} for t in tracks],
         "next": next_track(markers, tracks),
+        "monitor_delay": None if heard is None else round(elapsed - heard, 2),
+        "auto_problem": problem,
     })
 
 

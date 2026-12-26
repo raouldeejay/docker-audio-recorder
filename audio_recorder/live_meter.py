@@ -19,6 +19,9 @@ HISTORY_VALUES = 7200  # after an hour, neighbours merge so the whole session fi
 QUEUE_CHUNKS = 200  # about 5 s; after that the meters drop audio
 IDLE_SECONDS = 30  # keep measuring this long after the last page closes
 FLOOR = -120.0
+SCOPE_POINTS_PER_SECOND = 2000
+SCOPE_POINTS = 100  # one block
+SCOPE_SCALE = 4000  # full scale; whole numbers keep the snapshots small
 STALL_SECONDS = 5  # FFmpeg is restarted when it takes no audio for this long
 SILENT = -70.0  # LUFS; EBU R128 ignores anything below this
 
@@ -40,6 +43,30 @@ def _loudest(*values):
     return max((value for value in values if value is not None), default=None)
 
 
+def _correlation(left, right, middle):
+    """Correlation from the power of both channels and of their average."""
+    if min(left, right) <= 1e-7:  # -70 dB: noise would decide the outcome
+        return None
+    value = (4 * middle - left - right) / (2 * math.sqrt(left * right))
+    return round(max(-1.0, min(1.0, value)), 2)
+
+
+def scope_points(chunk, rate, depth, channels):
+    """Return a few evenly spaced (left, right) samples from whole frames."""
+    width = depth // 8
+    frame = width * channels
+    # An odd step, or a test tone of 1 kHz would be sampled at two phases only.
+    step = ((rate // SCOPE_POINTS_PER_SECOND - 1) | 1) * frame
+
+    def sample(at):
+        if depth == 8:
+            return round((chunk[at] - 128) / 128 * SCOPE_SCALE)
+        value = int.from_bytes(chunk[at + width - 2:at + width], "little", signed=True)
+        return round(value / 32768 * SCOPE_SCALE)
+
+    return [(sample(at), sample(at + width)) for at in range(0, len(chunk), step)]
+
+
 class LiveMeter:
     """Feed whole PCM frames with push(); read JSON snapshots from watch().
 
@@ -58,6 +85,7 @@ class LiveMeter:
         self._viewers = 0
         self._last_viewed = -math.inf
         self._thread = None
+        self._scope = deque(maxlen=SCOPE_POINTS)
         self._clear(0)
 
     def _clear(self, session):
@@ -69,6 +97,7 @@ class LiveMeter:
             "incomplete": False,  # some audio since the reset was not measured
             "momentary": None, "short_term": None, "integrated": None,
             "range": 0.0, "loudness_max": None, "true_peak": FLOOR,
+            "correlation": None, "scope": [],  # scope: left, right, left, right, ...
         }
 
     # -- called by the app -------------------------------------------------
@@ -172,6 +201,7 @@ class LiveMeter:
         with self._changed:
             self._clear(int(time.time() * 1000))
             self._state.update(live=True, incomplete=incomplete)
+        self._scope.clear()
         output = io.BufferedReader(proc.stdout)
         reader = threading.Thread(
             target=self._read, args=(output, min(channels, 2)), daemon=True
@@ -192,6 +222,8 @@ class LiveMeter:
                         accepted = time.monotonic()
                         time.sleep(0.01)
                         continue
+                    if channels > 1 and self._viewers:
+                        self._scope.extend(scope_points(view, rate, depth, channels))
                 written = proc.stdin.write(view)
                 if written:
                     view = view[written:]
@@ -207,7 +239,9 @@ class LiveMeter:
             proc.stdin.close()
             output.close()
             with self._changed:
-                self._state.update(live=False, peak=[FLOOR, FLOOR], rms=[FLOOR, FLOOR])
+                self._state.update(
+                    live=False, peak=[FLOOR, FLOOR], rms=[FLOOR, FLOOR], correlation=None, scope=[],
+                )
                 self._version += 1
                 self._changed.notify_all()
 
@@ -223,18 +257,22 @@ class LiveMeter:
                 peak.append(round(_number(value), 1))
             elif name.endswith(".RMS_level"):
                 power.append(10 ** (_number(value) / 10))
-                if len(power) < channels:
+                # Stereo comes with a third channel: the average of both.
+                if len(power) < (3 if channels > 1 else 1):
                     continue
                 blocks.append(power)
-                rms = [
-                    round(_to_db(sum(channel) / len(blocks), 10), 1) for channel in zip(*blocks)
-                ]
+                means = [sum(channel) / len(blocks) for channel in zip(*blocks)]
+                rms = [round(_to_db(mean, 10), 1) for mean in means]
+                scope = [value for point in list(self._scope) for value in point]
                 with self._changed:
                     for channel, level in enumerate((peak * 2)[:2]):
                         if level > -0.05:
                             self._state["clipped"][channel] = True
                     # A mono input drives both meters.
-                    self._state.update(peak=(peak * 2)[:2], rms=(rms * 2)[:2])
+                    self._state.update(
+                        peak=(peak * 2)[:2], rms=(rms * 2)[:2], scope=scope,
+                        correlation=_correlation(*means) if channels > 1 else None,
+                    )
                     self._version += 1
                     self._changed.notify_all()
                 peak, power = [], []
@@ -267,8 +305,9 @@ def meter_command(rate, depth, channels):
         "ebur128=peak=true:metadata=1:framelog=quiet",
         output,
     ]
-    if channels > 2:
-        filters.insert(0, "pan=stereo|c0=c0|c1=c1")
+    if channels > 1:
+        filters.insert(1, "pan=3c|c0=c0|c1=c1|c2=0.5*c0+0.5*c1")
+        filters.insert(-2, "pan=stereo|c0=c0|c1=c1")
     return [
         "ffmpeg", "-hide_banner", "-nostats", "-v", "error",
         "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer",

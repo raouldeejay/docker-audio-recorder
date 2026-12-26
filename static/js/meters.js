@@ -1,3 +1,5 @@
+import { initPhase, renderPhase } from "./phase.js?v=phase-1";
+
 const FLOOR = -120;
 const LEVEL_TICKS = [0, -6, -12, -18, -30, -45, -60];
 const VU_TICKS = [3, 0, -3, -5, -10, -20];
@@ -342,6 +344,7 @@ function render(data) {
   updateHistory(data);
   renderBars(data);
   renderFigures(data);
+  renderPhase(data);
   if (redraw) drawRadar(data);
 }
 
@@ -390,6 +393,7 @@ export function initMeters() {
     buildMeter($("vuMeter"), VU_TICKS, vuPosition),
   ];
   initSettings();
+  initPhase();
   $("meterReset").addEventListener("click", () => fetch("/api/levels/reset", { method: "POST" }));
   window.addEventListener("resize", () => drawRadar(latest));
   document.addEventListener("visibilitychange", connect);

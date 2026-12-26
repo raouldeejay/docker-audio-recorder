@@ -225,8 +225,18 @@ monitor:
     the circle keeps adapting to the running time, so it always shows the whole
     session, with the newest sound at 12 o'clock. The corners show the length of
     the first turn (then "All") and the running time.
+- **Analyzer**: level per one-third-octave band from 20 Hz to 20 kHz, with the average
+  since the start as an orange line. Point at a bar for its exact level. The filters
+  meet the class 1 limits of IEC 61260-1:2014 for filter shape, effective bandwidth, and
+  summation. This is not a certified instrument: the sound card and turntable are not
+  part of that. Pink noise shows as a flat line. It runs only while it is visible.
+- **Vectorscope**: mono is a vertical line and out of phase a horizontal one, with the
+  correlation below it. The size follows the level, so quiet passages stay readable.
+
+  Switch between the radar, analyzer, and vectorscope with the buttons above them. A
+  window of at least 1180 pixels wide shows all three.
 - **Figures**: short-term, integrated, highest short-term (loudness max), loudness
-  range, peak to loudness, and highest true peak.
+  range, peak to loudness, highest true peak, correlation, and the louder channel.
 
 Set the input level by the **highest true peak**: keep it a few dB below 0 dBTP.
 The figures reset when a recording starts, and with **Reset meters**. They keep
@@ -367,7 +377,9 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Discogs integration: look up a release and read metadata (artist, title, label, year, track list) to tag files and suggest folder/file names, similar to Kid3's Discogs import
 - [x] Waveform display of the live input and finished recordings
 - [x] Live loudness radar (EBU R128) with vertical peak, RMS, and VU meters
-- [x] Phase scope display (stereo correlation / goniometer) in the live monitor
+- [x] Vectorscope with stereo correlation in the live monitor
+- [x] Real-time analyzer in one-third-octave bands, with filters that meet the class 1 limits of IEC 61260-1:2014
+- [x] Switch between radar, analyzer and vectorscope, or see all three on a wide screen
 - [x] Export tracks from markers, keeping the original recording
 - [x] Click and pop detection, automatic and by hand while auditioning, kept as a reviewable list
 - [x] Click repair of identified clicks only, into a separate copy; all other samples stay identical
@@ -389,6 +401,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Rip details in metadata and file tags: who made the rip, the gear used (turntable, cartridge, preamp, interface), and notes, from reusable presets and together with the processing history
 - [x] Automatic track markers while recording
 - [x] Markers placed on what is heard, adjusted for the delay of the browser monitor
+- [ ] Gaps between tracks: give a track its own end, so a long pause is left out of the export (label regions already work, but only from Audacity)
 - [ ] Recording scheduling
 - [ ] Audio playback in web interface
 - [ ] Cloud storage integration

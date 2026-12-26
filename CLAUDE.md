@@ -56,6 +56,8 @@ arecord → _capture_reader_loop → capture_byte_queue → _audio_router_loop
 
 `LiveMeter` (`audio_recorder/live_meter.py`) runs FFmpeg at low priority on its own bounded queue, only while a page is watching or a recording runs, and restarts at the start of a recording so the figures describe that recording. `/api/levels` streams every meter value in one SSE connection; `static/js/meters.js` draws them. The radar history keeps the whole session by merging neighbouring points; `LiveMeter._add_point` and `addPoint` in `meters.js` must stay identical. Keep level calculations out of the router.
 
+The analyzer runs in the browser on `/stream16.wav` (`static/js/spectrum.js`), only while it is visible. Its filters (`static/js/bands.js`) must keep meeting IEC 61260-1:2014 class 1; after any change run `node tests/third_octave.mjs`.
+
 ### Engine lifecycle
 
 Changing sample rate, bit depth, or input restarts `arecord`. `engine_lock` serializes restarts against recording start, and `init_continuous_audio_engine()` will not restart a running capture during a recording. Go through it or `_ensure_monitor_engine()`, not `_init_engine_unlocked()`.

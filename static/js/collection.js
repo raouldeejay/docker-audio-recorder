@@ -1,5 +1,5 @@
-import { createListCheck } from "./lists.js?v=phase-1";
-import { element, request } from "./rip.js?v=phase-1";
+import { createListCheck } from "./lists.js?v=views-1";
+import { element, request } from "./rip.js?v=views-1";
 
 const ENDPOINT = "/api/discogs/collection";
 const FOLDER_KEY = "discogsFolder";

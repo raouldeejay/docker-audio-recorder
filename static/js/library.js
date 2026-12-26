@@ -1,5 +1,5 @@
-import { closeClicks, initClicks, openClicks } from "./clicks.js?v=phase-1";
-import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=phase-1";
+import { closeClicks, initClicks, openClicks } from "./clicks.js?v=views-1";
+import { closeLoudness, initLoudness, openLoudness } from "./loudness.js?v=views-1";
 import {
   closeMarkers,
   drawMarkerLines,
@@ -7,10 +7,10 @@ import {
   initMarkers,
   openMarkers,
   renderMarkers,
-} from "./markers.js?v=phase-1";
-import { closeRip, openRip } from "./rip.js?v=phase-1";
-import { closeCollection, openCollection } from "./collection.js?v=phase-1";
-import { drawWaveform } from "./waveform.js?v=phase-1";
+} from "./markers.js?v=views-1";
+import { closeRip, openRip } from "./rip.js?v=views-1";
+import { closeCollection, openCollection } from "./collection.js?v=views-1";
+import { drawWaveform } from "./waveform.js?v=views-1";
 
 const list = document.getElementById("recordingList");
 const status = document.getElementById("libraryStatus");

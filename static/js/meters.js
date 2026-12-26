@@ -1,4 +1,6 @@
-import { initPhase, renderPhase } from "./phase.js?v=phase-1";
+import { initPhase, renderPhase } from "./phase.js?v=views-1";
+import { initScopes } from "./scopes.js?v=views-1";
+import { initSpectrum, renderSpectrum } from "./spectrum.js?v=views-1";
 
 const FLOOR = -120;
 const LEVEL_TICKS = [0, -6, -12, -18, -30, -45, -60];
@@ -14,7 +16,7 @@ const RED = "#ff3b30";
 const GRID = "#6d90a8";
 const DEFAULTS = {
   target: -18, turn: 240, resolution: 6, momentaryRange: 18, peakAlert: -1, loudAlert: 6,
-  vuReference: -18, dbuFullScale: null,
+  vuReference: -18, dbuFullScale: null, analyzerSpeed: 0.125,
 };
 
 const $ = id => document.getElementById(id);
@@ -345,6 +347,7 @@ function render(data) {
   renderBars(data);
   renderFigures(data);
   renderPhase(data);
+  renderSpectrum(data, settings.analyzerSpeed);
   if (redraw) drawRadar(data);
 }
 
@@ -370,6 +373,7 @@ function initSettings() {
     loudAlert: $("meterLoudAlert"),
     vuReference: $("meterVuReference"),
     dbuFullScale: $("meterDbuFullScale"),
+    analyzerSpeed: $("meterAnalyzerSpeed"),
   };
   Object.entries(inputs).forEach(([name, input]) => {
     input.value = settings[name] ?? "";
@@ -386,6 +390,11 @@ function initSettings() {
   });
 }
 
+function drawScopes() {
+  drawRadar(latest);
+  renderSpectrum(latest, settings.analyzerSpeed);
+}
+
 export function initMeters() {
   radar = $("loudnessRadar");
   bars = [
@@ -394,8 +403,10 @@ export function initMeters() {
   ];
   initSettings();
   initPhase();
+  initSpectrum();
+  initScopes(drawScopes);
   $("meterReset").addEventListener("click", () => fetch("/api/levels/reset", { method: "POST" }));
-  window.addEventListener("resize", () => drawRadar(latest));
+  window.addEventListener("resize", drawScopes);
   document.addEventListener("visibilitychange", connect);
   drawRadar(null);
   connect();

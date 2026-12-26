@@ -6,7 +6,6 @@ const SLOW = 1 / 60; // smooths the figures over about 3 seconds at 20 updates a
 const OUT_OF_PHASE = -0.2;
 
 let canvas = null;
-let panel = null;
 let gain = 1;
 let figures = { correlation: null, balance: null };
 let session = null;
@@ -68,24 +67,27 @@ function draw(data) {
 
   // Older points fade out instead of disappearing at once.
   context.fillStyle = "rgba(0, 0, 0, 0.3)";
-  context.fillRect(0, 0, width, width);
+  const bar = Math.max(8, width / 28);
+  const plot = height - bar * 3.5;
+  context.fillRect(0, 0, width, plot);
   const center = width / 2;
-  const radius = center * 0.88;
+  const middle = plot / 2;
+  const radius = middle * 0.95;
   context.strokeStyle = LEFT_RIGHT;
   context.globalAlpha = 0.35;
   context.lineWidth = 1;
-  line(context, center, center - radius, center, center + radius);
-  line(context, center - radius, center, center + radius, center);
+  line(context, center, middle - radius, center, middle + radius);
+  line(context, center - radius, middle, center + radius, middle);
   const diagonal = radius * Math.SQRT1_2;
-  line(context, center - diagonal, center - diagonal, center + diagonal, center + diagonal);
-  line(context, center + diagonal, center - diagonal, center - diagonal, center + diagonal);
+  line(context, center - diagonal, middle - diagonal, center + diagonal, middle + diagonal);
+  line(context, center + diagonal, middle - diagonal, center - diagonal, middle + diagonal);
   context.globalAlpha = 1;
   context.fillStyle = "#e8e8e8";
   context.font = `${Math.max(9, width / 24)}px sans-serif`;
   context.textAlign = "center";
   context.textBaseline = "middle";
-  context.fillText("L", center - diagonal * 1.08, center - diagonal * 1.08);
-  context.fillText("R", center + diagonal * 1.08, center - diagonal * 1.08);
+  context.fillText("L", center - diagonal * 1.1, middle - diagonal * 1.1);
+  context.fillText("R", center + diagonal * 1.1, middle - diagonal * 1.1);
 
   const points = [];
   let largest = 0;
@@ -101,9 +103,9 @@ function draw(data) {
   }
   context.fillStyle = TRACE;
   points.forEach(({ x, y }) => {
-    context.fillRect(center + x * gain * radius - 0.75, center - y * gain * radius - 0.75, 1.5, 1.5);
+    context.fillRect(center + x * gain * radius - 0.75, middle - y * gain * radius - 0.75, 1.5, 1.5);
   });
-  drawBar(context, width, width + 4, Math.max(8, width / 28), data.correlation);
+  drawBar(context, width, plot + 4, bar, data.correlation);
 }
 
 function setText(id, text) {
@@ -111,7 +113,7 @@ function setText(id, text) {
 }
 
 function describe(correlation, live) {
-  if (!live || correlation === null) return "Waiting for a stereo signal.";
+  if (!live || correlation === null) return "";
   if (correlation < OUT_OF_PHASE) {
     return "Left and right are mostly out of phase. Check the cartridge wiring: one channel may be reversed.";
   }
@@ -120,7 +122,6 @@ function describe(correlation, live) {
 }
 
 export function renderPhase(data) {
-  if (!panel.open) return;
   if (data.session !== session || !data.live) figures = { correlation: null, balance: null };
   session = data.session;
   figures.correlation = smooth(figures.correlation, data.correlation);
@@ -137,13 +138,4 @@ export function renderPhase(data) {
 
 export function initPhase() {
   canvas = $("phaseScope");
-  panel = $("phasePanel");
-  try {
-    panel.open = localStorage.getItem("phasePanel") !== "closed";
-  } catch (_) {}
-  panel.addEventListener("toggle", () => {
-    try {
-      localStorage.setItem("phasePanel", panel.open ? "open" : "closed");
-    } catch (_) {}
-  });
 }

@@ -1,4 +1,4 @@
-import { element, request } from "./rip.js?v=phase-1";
+import { element, request } from "./rip.js?v=views-1";
 
 const ENDPOINT = "/api/recording/markers";
 const AUTO_ENDPOINT = "/api/recording/auto-markers";

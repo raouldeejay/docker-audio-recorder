@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=phase-1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=views-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -496,6 +496,11 @@
     <section class="app-view is-active" data-view="dashboard">
     <div class="section">
         <span id="recordingStatus" class="sr-only" role="status" aria-live="polite">Idle</span>
+        <div class="scope-tabs" role="group" aria-label="Meter view">
+            <button type="button" data-scope-target="radar">Radar</button>
+            <button type="button" data-scope-target="spectrum">Analyzer</button>
+            <button type="button" data-scope-target="vector">Vectorscope</button>
+        </div>
         <div class="meters">
             <div class="meter-group" id="levelMeter">
                 <span class="meter-title">dBFS</span>
@@ -505,8 +510,12 @@
                 <span class="meter-title">VU</span>
                 <div class="meter-body"></div>
             </div>
-            <canvas id="loudnessRadar" class="loudness-radar" role="img"
+            <canvas id="loudnessRadar" class="scope-view" data-scope="radar" role="img"
                     aria-label="Loudness radar: short-term loudness over time, with momentary loudness around the edge"></canvas>
+            <canvas id="spectrum" class="scope-view" data-scope="spectrum" role="img"
+                    aria-label="Analyzer: level per one-third-octave band, with the average since the start"></canvas>
+            <canvas id="phaseScope" class="scope-view" data-scope="vector" role="img"
+                    aria-label="Vectorscope: mono is a vertical line, out of phase is a horizontal one"></canvas>
         </div>
         <dl class="meter-figures">
             <div><dt>Short-term</dt><dd id="meterShortTerm">−∞</dd></div>
@@ -515,21 +524,12 @@
             <div><dt>Loudness range</dt><dd id="meterRange">0.0 LU</dd></div>
             <div><dt>Peak to loudness</dt><dd id="meterPeakToLoudness">−</dd></div>
             <div><dt>Highest true peak</dt><dd id="meterTruePeak">−∞</dd></div>
+            <div><dt>Correlation</dt><dd id="phaseCorrelation">−</dd></div>
+            <div><dt>Louder channel</dt><dd id="phaseBalance">−</dd></div>
             <div id="meterDbuFigure" hidden><dt>Level</dt><dd id="meterDbu">−∞</dd></div>
         </dl>
         <p id="meterStatus" class="filename-template-preview"></p>
-        <details id="phasePanel" class="marker-panel" open>
-            <summary>Phase scope</summary>
-            <div class="phase">
-                <canvas id="phaseScope" class="phase-scope" role="img"
-                        aria-label="Phase scope: mono is a vertical line, out of phase is a horizontal one"></canvas>
-                <dl class="meter-figures">
-                    <div><dt>Correlation</dt><dd id="phaseCorrelation">−</dd></div>
-                    <div><dt>Louder channel</dt><dd id="phaseBalance">−</dd></div>
-                </dl>
-            </div>
-            <p id="phaseStatus" class="filename-template-preview"></p>
-        </details>
+        <p id="phaseStatus" class="filename-template-preview"></p>
         <details class="marker-panel">
             <summary>Meter settings</summary>
             <div class="meter-settings">
@@ -554,6 +554,12 @@
                     <select id="meterMomentaryRange">
                         <option value="9">±9 LU</option>
                         <option value="18">±18 LU</option>
+                    </select>
+                </label>
+                <label>Analyzer speed
+                    <select id="meterAnalyzerSpeed">
+                        <option value="0.125">Fast (125 ms)</option>
+                        <option value="1">Slow (1 s)</option>
                     </select>
                 </label>
                 <label>Peak alert (dBTP)

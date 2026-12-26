@@ -1,4 +1,4 @@
-import { element, request } from "./rip.js?v=lists-1";
+import { element, request } from "./rip.js?v=live-markers-1";
 
 const LIST_KEY = "discogsList";
 

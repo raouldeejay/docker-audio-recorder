@@ -1,4 +1,4 @@
-import { drawWaveform } from "./waveform.js?v=lists-1";
+import { drawWaveform } from "./waveform.js?v=live-markers-1";
 
 function renderTransport(active) {
   const button = document.getElementById("monitorToggle");

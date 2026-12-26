@@ -2067,6 +2067,44 @@ class RecordingLibraryApiTests(unittest.TestCase):
         self.assertEqual(status["recording_elapsed"], 0.5)
         self.assertEqual(waveform["points"], [[0.25, 0.25, 0.25, 0.25]] * 10)
 
+    def test_marks_tracks_while_recording(self):
+        url = "/api/recording/markers"
+        self.assertEqual(self.client.post(url, json={}).status_code, 409)
+        path = Path(self.root.name, "side.aiff")
+        labels = Path(f"{path}.labels.txt")
+        tracks = [{"position": p, "title": t} for p, t in
+                  (("A1", "Untitled"), ("A2", "Untitled"), ("A3", "Two"), ("A4", "End"))]
+        Path(f"{path}.json").write_text(json.dumps(
+            {"discogs": {"release_id": 5, "mode": "side", "side": "A", "tracks": tracks}}
+        ))
+        recorder_app.wav_recorder = SimpleNamespace(path=str(path))
+        recorder_app.is_recording = True
+        recorded = PeakAccumulator(48000, 16, 2)
+
+        def mark(frames, label):
+            recorded.total_frames = frames
+            return self.client.post(url, json={"label": label})
+
+        with patch.object(recorder_app, "recording_waveform", recorded):
+            first = mark(4800, "Untitled").json
+            self.assertEqual((first["marker"]["start"], first["next"]), (0.0, 1))
+            self.assertEqual(first["tracks"][0], {"position": "A1", "title": "Untitled"})
+            self.assertEqual(mark(48000, "Untitled").status_code, 409)  # pressed twice
+            self.assertEqual(mark(96001, "Untitled").json["next"], 2)
+            self.assertEqual(mark(480000, "End").json["next"], 4)  # one track skipped
+            self.assertEqual(
+                labels.read_text(),
+                "0.000000\t0.000000\tUntitled\n1.500021\t1.500021\tUntitled\n"
+                "9.500000\t9.500000\tEnd\n",
+            )
+            self.assertEqual(self.client.delete(url, json={"start": 4}).status_code, 404)
+            left = self.client.delete(url, json={"start": 9.5}).json
+            self.assertEqual((len(left["markers"]), left["next"]), (2, 2))
+            self.assertEqual(self.client.get(url).json["markers"], left["markers"])
+            with patch("app._write_text_atomically", side_effect=OSError("disk full")):
+                self.assertEqual(mark(960000, "Two").status_code, 500)
+            self.assertTrue(recorder_app._recording_active())
+
     def test_status_reports_recording_start_timestamp(self):
         recorder_app.wav_recorder = SimpleNamespace(path="recording.aiff")
         recorder_app.is_recording = True

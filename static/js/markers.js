@@ -1,4 +1,4 @@
-import { drawWaveform } from "./waveform.js?v=lists-1";
+import { drawWaveform } from "./waveform.js?v=live-markers-1";
 
 const VIEW_SECONDS = [60, 30, 10, 3, 1, 0.25];
 const GRAB_PIXELS = 12;

@@ -959,3 +959,24 @@
 .discogs-release-card:hover:not(:disabled) {
   background: var(--sl-color-primary-50);
 }
+
+.live-markers {
+  margin: 0.5rem 0 1rem;
+}
+
+.live-markers > button {
+  width: 100%;
+  min-height: 3rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.live-markers__list {
+  max-height: 9rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}

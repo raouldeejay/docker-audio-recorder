@@ -151,6 +151,15 @@ Audacity's *File > Import > Labels*, and labels edited in Audacity can be
 imported back. No marker file format is shared with Ableton Live, so
 Live has no marker import yet.
 
+#### While recording
+
+Press **Mark track start**, or the **M** key, when a track begins. With a Discogs
+side or release, the button names the track it will mark; **Skip this track** goes
+to the next one. The marker is placed half a second before you press, to allow for
+reaction time, and counts recorded audio, so it fits the file exactly. **Undo last**
+removes the latest marker. Every marker is saved at once in the same label file, and
+can be moved in the Library afterwards.
+
 ### Click detection
 
 Open **Clicks** under the Library player to find clicks and pops. Detection
@@ -353,7 +362,7 @@ Recordings are saved to `./recordings/` on the host machine. This directory is m
 - [x] Click repair of identified clicks only, into a separate copy; all other samples stay identical
 - [x] Library markers with Audacity label import and export
 - [ ] Marker export for Ableton Live (locators / warp markers)
-- [ ] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
+- [x] Manual real-time split markers stored non-destructively, preserving every captured sample and allowing split points to be adjusted later
 - [x] Waveform-assisted manual split-point selection for completed recordings
 - [x] Suggested track splits from Discogs track durations, with manual adjustment before splitting
 - [x] Suggested gap-based split points, tolerant of vinyl and tape surface noise rather than requiring digital silence

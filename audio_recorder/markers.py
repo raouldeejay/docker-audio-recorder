@@ -62,6 +62,20 @@ def format_labels(markers):
     )
 
 
+def next_track(markers, tracks):
+    """Return the index of the listed track to mark next.
+
+    Names are followed in order, because titles can repeat on one release.
+    """
+    index = 0
+    for marker in markers:
+        for candidate in range(index, len(tracks)):
+            if tracks[candidate]["title"].casefold() == marker["label"].casefold():
+                index = candidate + 1
+                break
+    return index
+
+
 def _seconds(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("Marker times must be numbers")

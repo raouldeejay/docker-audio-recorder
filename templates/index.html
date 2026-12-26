@@ -17,7 +17,7 @@
             document.documentElement.classList.toggle("sl-theme-light", !dark);
         } catch (e) {}
     </script>
-    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=lists-1"></script>
+    <script type="module" src="{{ url_for('static', filename='js/app.js') }}?v=live-markers-1"></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; }
 
@@ -576,6 +576,15 @@
         </div>
         <canvas id="recordingWaveform" class="recording-waveform" hidden
                 aria-label="Progressive recording waveform"></canvas>
+        <div id="liveMarkers" class="live-markers" hidden>
+            <button id="liveMark" type="button" title="Shortcut: M">Mark track start</button>
+            <div class="marker-actions">
+                <button id="liveMarkSkip" type="button">Skip this track</button>
+                <button id="liveMarkUndo" type="button">Undo last</button>
+            </div>
+            <p id="liveMarkStatus" class="rip-status" role="status"></p>
+            <ol id="liveMarkList" class="live-markers__list" aria-label="Markers in this recording"></ol>
+        </div>
         <div class="recording-setup">
             <input id="filenameTemplate" type="hidden" value="manual">
             <input id="filenameMode" type="hidden" value="manual">
@@ -1361,6 +1370,7 @@ function renderRecordingControl(recording, pending = false) {
     status.classList.toggle("recording", recordingActive);
     document.querySelector(".app-brand")?.classList.toggle("is-recording", recordingActive);
     updateRecordingFavicon(recordingActive);
+    window.updateLiveMarkers?.(recordingActive);
     renderRecordingWaveform(recordingActive);
     if (!recordingActive) setRecordingTimer(null);
 }
@@ -1373,7 +1383,11 @@ function renderRecordingWaveform(recording) {
     if (starting) window.drawWaveform(canvas, null); // clear the previous recording
     fetch("/api/waveform/recording", { cache: "no-store" })
         .then(response => response.ok ? response.json() : null)
-        .then(waveform => waveform && window.drawWaveform(canvas, waveform))
+        .then(waveform => {
+            if (!waveform) return;
+            window.drawWaveform(canvas, waveform);
+            window.drawLiveMarkers?.(canvas, waveform.total_frames / waveform.sample_rate);
+        })
         .catch(() => {});
 }
 

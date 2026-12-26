@@ -51,7 +51,7 @@ from audio_recorder.gain import find_clipping, write_gain_copy
 from audio_recorder.gaps import confirm_start, find_gaps, measure_levels, suggest_tracks
 from audio_recorder.live_meter import LiveMeter
 from audio_recorder.loudness import measure_loudness
-from audio_recorder.markers import format_labels, normalize_markers, parse_labels
+from audio_recorder.markers import format_labels, next_track, normalize_markers, parse_labels
 from audio_recorder.repair import repair_copy, write_preview
 from audio_recorder.rip import (
     PRESETS_FILENAME,
@@ -2673,6 +2673,58 @@ def api_save_recording_markers():
         _log(f"Failed to save markers: {e}")
         return jsonify({"error": "Failed to save markers"}), 500
     return jsonify({"markers": markers})
+
+
+live_markers_lock = threading.Lock()
+LIVE_MARKER_REACTION_S = 0.5  # people press after they hear the music start
+LIVE_MARKER_MIN_DISTANCE_S = 1.0
+
+
+@app.route("/api/recording/markers", methods=["GET", "POST", "DELETE"])
+def api_live_markers():
+    """List, add, or remove markers in the recording that is being made.
+
+    Positions count the audio that was written, so they fit the file exactly.
+    """
+    elapsed = _recording_elapsed()  # first, so that waiting does not move the marker
+    payload = {} if request.method == "GET" else request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid request"}), 400
+    try:
+        with live_markers_lock:
+            recording = _active_recording_path()
+            if recording is None or elapsed is None:
+                return jsonify({"error": "No recording is running"}), 409
+            markers, marker = _read_recording_markers(recording), None
+            if request.method == "POST":
+                start = max(0.0, elapsed - LIVE_MARKER_REACTION_S)
+                [marker] = normalize_markers([{"start": start, "label": payload.get("label", "")}])
+                if any(abs(m["start"] - start) < LIVE_MARKER_MIN_DISTANCE_S for m in markers):
+                    return jsonify({"error": "There is already a marker here"}), 409
+                markers = normalize_markers([*markers, marker])
+            elif request.method == "DELETE":
+                kept = [m for m in markers if m["start"] != payload.get("start")]
+                if len(kept) == len(markers):
+                    return jsonify({"error": "This marker no longer exists"}), 404
+                markers = kept
+            if request.method != "GET":
+                labels = _recording_labels_path(recording)
+                if markers:
+                    _write_text_atomically(labels, format_labels(markers))
+                else:
+                    labels.unlink(missing_ok=True)
+            tracks = _read_recording_metadata(recording).get("discogs", {}).get("tracks", [])
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except OSError as e:
+        _log(f"Failed to save a marker while recording: {e}")
+        return jsonify({"error": "The marker could not be saved; the recording continues"}), 500
+    return jsonify({
+        "marker": marker,
+        "markers": markers,
+        "tracks": [{"position": t.get("position", ""), "title": t["title"]} for t in tracks],
+        "next": next_track(markers, tracks),
+    })
 
 
 def _analysis_request(action):

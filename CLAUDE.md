@@ -78,6 +78,8 @@ The filesystem is the only store; there is no database. Each recording can have 
 - `<recording>.loudness.json`: EBU R128 measurement, ignored when the file size or modification time no longer matches.
 - `<recording>.clicks.txt`: detected clicks in the same label format, labelled `auto <dB>`, `confirmed <dB>`, or `manual <dB>`, plus ` 33rpm` or ` 45rpm` when the click returns every turn of the record. A new scan replaces only the `auto` ones.
 
+`/api/recording/markers` writes the label file of the active recording; `/api/recordings/markers` refuses it. Live positions come from the frames in `recording_waveform`, never from wall time.
+
 Click detection (`audio_recorder/clicks.py`) only locates clicks; repair (`audio_recorder/repair.py`) must never touch samples outside the listed regions, and never writes to the source recording. Unconfirmed `auto` clicks are repaired only when they repeat every turn (`_repairable`). It works on 1 ms block peaks because pure Python cannot visit every sample of a side on a Pi. When changing `find_scratches`, compare 1.8 s and 1.333 s with unrelated intervals on real recordings: four beats at 133 or 180 BPM last exactly one turn.
 
 Loudness copies (`audio_recorder/gain.py`) apply one gain and cut at full scale. The server refuses to clip unless the request repeats the exact number of clipped samples it reported. Processed copies append a step to `history` in the metadata sidecar; use `_processed_copy_paths()` and `_finish_processed_copy()` for new kinds of processing.
